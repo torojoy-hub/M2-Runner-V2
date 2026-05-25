@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.lib
+*.exp
+*.obj
+*.ilk
+*.pdb
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.sln
+*.suo
+
+# Build output
+m2_attack_dll/m2_attack_dll.dll
+m2_attack_dll/m2_attack_dll2.dll
+m2_attack_dll/m2_attack_dll3.dll
+m2_attack_dll/m2_attack_dll.exp
+m2_attack_dll/m2_attack_dll.lib
+m2_attack_dll/m2_attack_dll.obj
+
+# User data (keep in repo but don't overwrite on update)
+configs/runner_v2_config.json
+
+# Release build
+release_build/
+*.zip
+
+# Logs
+logs/
+*.log
+
+# Update temp
+.update_backup/
+update_*.zip
+
+# Temp screenshots
+*.bmp
+*.png

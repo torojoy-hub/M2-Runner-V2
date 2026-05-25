@@ -1,0 +1,8 @@
+LIBRARY m2_attack_dll
+EXPORTS
+    M2_StartPipeServer
+    M2_StopPipeServer
+    M2_IsRunning
+    M2_SetAttackOffset
+    M2_SetAttackMode
+    M2_SetRateLimit

@@ -1,0 +1,78 @@
+{
+  "updated_at": "2026-05-23",
+  "entrypoints": {
+    "navigation": "DOC_INDEX.md",
+    "reverse_memory": "MEMORY_MAP.md"
+  },
+  "route": {
+    "scene_table": "ROUTE_SCENE_TABLE.csv",
+    "transfer_table": "ROUTE_TRANSFER_TABLE.csv",
+    "graph_edges": "ROUTE_GRAPH_SEED.csv",
+    "routes_from_start": "ROUTE_FROM_START.csv",
+    "execution_edge_candidates": "ROUTE_EXECUTION_EDGE_CANDIDATES.csv",
+    "execution_edge_candidates_v2": "ROUTE_EXECUTION_EDGE_CANDIDATES_V2.csv",
+    "execution_points": "ROUTE_EXECUTION_POINTS.csv",
+    "scene_stg_table": "ROUTE_SCENE_STG_TABLE.csv",
+    "scene_area_static_bindings": "ROUTE_SCENE_AREA_STATIC_BINDINGS.csv",
+    "summary": "ROUTE_GRAPH_SEED.md",
+    "generator": "tools/m2_route_graph_dump.py",
+    "query_tool": "tools/m2_route_query.py",
+    "stg_generator": "tools/m2_scene_stg_dump.py",
+    "static_binding_tool": "tools/m2_static_area_binding.py",
+    "execution_points_tool": "tools/m2_route_execution_points.py",
+    "portal_dump_tool": "tools/m2_dump_pathfind_portals.py",
+    "status": "graph_ready_portal_rectangles_needed"
+  },
+  "skills": {
+    "raw": "SKILL_TABLE_RAW.csv",
+    "compact": "SKILL_TABLE_COMPACT.csv",
+    "name_groups": "SKILL_NAME_GROUPS.csv",
+    "job_raw": "JOB_SKILL_TABLE_RAW.csv",
+    "job_compact": "JOB_SKILL_TABLE_COMPACT.csv",
+    "summary": "SKILL_TABLES.md",
+    "generator": "tools/m2_skill_table_dump.py",
+    "status": "static_all_game_skills_done_runtime_player_skills_needed"
+  },
+  "items": {
+    "raw_or_full": "ITEM_ID_TABLE.csv",
+    "summary": "ITEM_ID_TABLE.md",
+    "inventory_vector": "MEMORY_MAP.md#backpack-slot--grid-enumeration-for-sellsupply",
+    "status": "item_template_ids_done_inventory_vector_static_confirmed_current_pipe_scan_needs_slot_addr_pos_fields_ui_pixel_grid_unconfirmed"
+  },
+  "monsters": {
+    "aggressive_table": "MONSTER_MAP_AGGRESSIVE_TABLE.csv",
+    "summary": "MONSTER_MAP_AGGRESSIVE_TABLE.md",
+    "status": "map_monster_ai_mode_done_spawn_row_layout_needed"
+  },
+  "npc_shop": {
+    "local_npc_table": "NPC_LOCAL_TABLE.csv",
+    "sale_lists": "NPC_SALELIST_TABLE.csv",
+    "repair_npcs": "NPC_REPAIR_TABLE.csv",
+    "summary": "NPC_SHOP_TABLES.md",
+    "generator": "tools/m2_npc_shop_dump.py",
+    "sell_reverse": "MEMORY_MAP.md#npc-trade--auto-sell",
+    "status": "sell_function_runtime_confirmed_request_npc_trade_selector_validation_needed",
+    "request_npc_trade": "0x00C78880 TTdMsgRequestNpcTrade msg=0x3308",
+    "npc_sell_menu_reply": "TAtsMsgReplyAns msg=0x3107 reply_index=3 opens sell menu for captured 原石店 梁玉 dialog",
+    "sell_item": "0x00C78D60 TTdMsgSellItem msg=0x330E arg1=item_instance_addr arg2=count"
+  },
+  "runtime_entries": {
+    "stage_static": "game_m2.exe+0x00E3DEB4",
+    "action_system": "[stage+0x38]",
+    "monster_system": "[stage+0x44]",
+    "item_system": "[stage+0x48]",
+    "trade_system": "[stage+0x6C]",
+    "skill_system": "[stage+0x68]",
+    "pathfind_manager": "[stage+0xD0]"
+  },
+  "dev_blockers_2026_05_23": {
+    "doc": "MEMORY_MAP.md#dev-blockers--2026-05-23",
+    "quiz": "Hook-only read_quiz_capture can miss after game restart or if quiz appears before hook; verify current-pid QUIZ_HOOK installed and add active-state fallback.",
+    "potion": "Use 0x006538B0 action item path by config id; 0x00A210B0 is shortcut UI route, not raw backpack slot.",
+    "sell": "Trade session opens; current failure is inventory count x0. Use WORD[item+0x12], preserve vector slot_index, sell_count>=1."
+  },
+  "known_blockers": [
+    "Codex-side external OpenProcess hit err=5 in current session",
+    "Prefer DLL pipe for live dumps: PathFind portal dump and TCtSkillSystem runtime dump"
+  ]
+}

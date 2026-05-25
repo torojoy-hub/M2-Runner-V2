@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "cheatengine": {
+      "command": "C:\\Users\\pc\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "args": [
+        "C:\\Users\\pc\\.codex\\tools\\cheatengine-mcp-bridge\\MCP_Server\\mcp_cheatengine.py"
+      ]
+    },
+    "ida_pro_mcp": {
+      "command": "C:\\Users\\pc\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "args": [
+        "C:\\Users\\pc\\AppData\\Roaming\\Python\\Python312\\site-packages\\ida_pro_mcp\\server.py"
+      ]
+    }
+  }
+}
