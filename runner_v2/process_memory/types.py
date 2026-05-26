@@ -102,7 +102,10 @@ class ProcessMemoryBase:
         self._last_write_target_id = 0
         self._dll_config_pending = False
         self._dll_config_applied = False
+        self._dll_route_ok: bool | None = None
         self._exc_log_state: dict = {}
+        # obj -> {"streak": int, "first_at": float} for debounced is_dead()
+        self._dead_confirm_state: dict[int, dict] = {}
 
     def _bind_kernel32(self) -> None:
         self.kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]

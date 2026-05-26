@@ -5,8 +5,9 @@
 ## 方式 A：双击（推荐）
 
 1. 在 **RUNNER V2** 根目录双击 **`一键编译DLL.bat`**
-2. 看到 `SUCCESS: ...\m2_attack_dll2.dll` 即成功
-3. **完全退出游戏和 Runner**，再重新打开 Runner
+2. 看到 `UPDATED: m2_attack_dll2.dll` 即成功（脚本：`m2_attack_dll/build_and_copy.bat`）
+3. **完全退出游戏和 Runner**，重新打开游戏，再启动 Runner（重新注入）
+4. 启动日志 **不得** 出现 `TEST_INVALID WARN already_injected`（出现则本次测试无效，见 `docs/MEMORY_DLL_CONTRACT.md` §0）
 
 ## 方式 B：VS 自带的 x86 命令行（最稳）
 
@@ -15,7 +16,7 @@
 
 ```bat
 cd /d "C:\Users\pc\Desktop\GameBot_YOLO_Studio_V1_Full\GameBot_M2_YOLO_Runner_V1\RUNNER V2\m2_attack_dll"
-build_audit_fix.bat
+build_and_copy.bat
 ```
 
 3. 显示 `BUILD OK` 后，完全退出游戏和 Runner 再开

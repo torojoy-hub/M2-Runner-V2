@@ -51,6 +51,15 @@ class PlayerLayout:
     MP_MODE_ALT = 0x1B08
     CLIENT_PLAYER_ID = 0xA4
     CURRENT_TARGET_FROM_ACTION = 0x534
+    # Actor unit block (CONTRACT_BOARD READY_RT): same world space as monster obj+0x2F08.
+    ACTOR_UNIT = 0x10D88
+    UNIT_WORLD_X = 0x50
+    UNIT_WORLD_Y = 0x54
+    UNIT_WORLD_Z = 0x58
+    # Direct world floats on player_obj (try first — mirrors MonsterObject layout).
+    WORLD_X = 0x2F08
+    WORLD_Y = 0x2F0C
+    WORLD_Z = 0x2F10
 
 
 class MonsterTree:

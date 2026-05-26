@@ -1,163 +1,208 @@
 # -*- coding: utf-8 -*-
-"""Static validation for script AST (no execution)."""
+"""Static script validation (no execution)."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any
 
-from .commands import COMMANDS, FORBIDDEN_COMMANDS, CONTROL_COMMANDS, CommandSpec
-from .conditions import validate_condition_expr
-from .schema import CommandStep, IfStep, LoopStep, ScriptDocument
+from .commands import get_command, validate_command_params
+from .conditions import TRIGGER_KINDS, validate_condition
+from .conditions import parse_condition, ConditionParseError
+from .schema import (
+    CommandStep,
+    ElseStep,
+    IfStep,
+    LoopStep,
+    ScriptDocument,
+    StructuredCondition,
+    TriggerHandler,
+)
+
+VAR_REF_SUFFIXES = ("_var",)
+SCRIPT_VAR_COMMANDS = frozenset({"set", "increment", "clear_var"})
 
 
-@dataclass
-class ValidationIssue:
-    level: str  # error | warn
-    message: str
-    path: str = ""
+class ValidationError(Exception):
+    def __init__(self, errors: list[str]):
+        self.errors = errors
+        super().__init__("; ".join(errors))
 
 
-@dataclass
-class ValidationResult:
-    ok: bool
-    issues: list[ValidationIssue] = field(default_factory=list)
+def validate_document(doc: ScriptDocument) -> list[str]:
+    errors: list[str] = []
+    known_vars: set[str] = set(doc.vars.keys())
+    script_vars = dict(doc.vars)
 
-    def errors(self) -> list[ValidationIssue]:
-        return [i for i in self.issues if i.level == "error"]
-
-
-def validate_document(doc: ScriptDocument) -> ValidationResult:
-    issues: list[ValidationIssue] = []
-    _walk_steps(doc.steps, issues, parent_path="steps")
-    if doc.watchdog and doc.watchdog.action not in COMMANDS and doc.watchdog.action not in (
-        "restart_script",
-        "stop_script",
-    ):
-        issues.append(
-            ValidationIssue(
-                "warn",
-                f"watchdog.action '{doc.watchdog.action}' is not a registered command",
-                path="watchdog",
-            )
+    for handler in doc.trigger_handlers:
+        errors.extend(
+            _validate_trigger_handler(handler, known_vars=known_vars, script_vars=script_vars)
         )
-    ok = not any(i.level == "error" for i in issues)
-    return ValidationResult(ok=ok, issues=issues)
+
+    errors.extend(_validate_steps(doc.steps, known_vars=known_vars, path="steps"))
+
+    if errors:
+        raise ValidationError(errors)
+    return []
 
 
-def _walk_steps(steps: list[Any], issues: list[ValidationIssue], *, parent_path: str) -> None:
-    for node in steps:
-        if isinstance(node, CommandStep):
-            _validate_command(node, issues)
-        elif isinstance(node, IfStep):
-            _validate_if(node, issues)
-        elif isinstance(node, LoopStep):
-            _validate_loop(node, issues)
-        else:
-            issues.append(
-                ValidationIssue("error", f"unknown step node type {type(node)}", path=parent_path)
-            )
+def _validate_trigger_handler(
+    handler: TriggerHandler,
+    *,
+    known_vars: set[str],
+    script_vars: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    errors.extend(
+        validate_condition(handler.when, script_vars=script_vars, path=handler.path)
+    )
+    errors.extend(_validate_steps(handler.do_steps, known_vars=known_vars, path=f"{handler.path}:do"))
+    return errors
 
 
-def _validate_command(step: CommandStep, issues: list[ValidationIssue]) -> None:
-    path = step.path or f"step[{step.step_index}]"
-    cmd = step.command
+def _validate_steps(steps: list[Any], *, known_vars: set[str], path: str) -> list[str]:
+    errors: list[str] = []
+    prev_was_if_without_else = False
 
-    if cmd in FORBIDDEN_COMMANDS:
-        issues.append(ValidationIssue("error", f"forbidden command '{cmd}'", path=path))
-        return
+    for step in steps:
+        if isinstance(step, CommandStep):
+            if step.command in SCRIPT_VAR_COMMANDS:
+                v = step.params.get("var")
+                if step.command == "set" and v:
+                    known_vars.add(str(v))
+            errors.extend(_validate_command_step(step, known_vars=known_vars))
+            if step.command == "else":
+                if not prev_was_if_without_else:
+                    errors.append(f"{step.path}: else without matching if")
+            prev_was_if_without_else = False
 
-    if not cmd:
-        issues.append(ValidationIssue("error", "empty command name", path=path))
-        return
+        elif isinstance(step, IfStep):
+            errors.extend(_validate_if(step, known_vars=known_vars))
+            prev_was_if_without_else = len(step.else_steps) == 0
 
-    spec = COMMANDS.get(cmd)
-    if not spec:
-        issues.append(ValidationIssue("error", f"unknown command '{cmd}'", path=path))
-        return
+        elif isinstance(step, ElseStep):
+            if not prev_was_if_without_else:
+                errors.append(f"{step.path}: else without matching if")
+            errors.extend(_validate_steps(step.steps, known_vars=known_vars, path=f"{step.path}"))
+            prev_was_if_without_else = False
 
-    if not spec.v1_supported:
-        issues.append(ValidationIssue("warn", f"command '{cmd}' not marked v1_supported", path=path))
+        elif isinstance(step, LoopStep):
+            errors.extend(_validate_loop(step, known_vars=known_vars))
+            prev_was_if_without_else = False
 
-    if cmd in CONTROL_COMMANDS:
-        issues.append(
-            ValidationIssue("error", f"control '{cmd}' must use mapping form, not bare command", path=path)
-        )
-        return
-
-    pmap = spec.param_map()
-    for key in step.params:
-        if key not in pmap and not key.startswith("_"):
-            issues.append(ValidationIssue("warn", f"unknown param '{key}' for '{cmd}'", path=path))
-
-    for ps in spec.params:
-        if ps.required and ps.name not in step.params:
-            # route_to: x,y required; map optional
-            issues.append(
-                ValidationIssue("error", f"missing required param '{ps.name}' for '{cmd}'", path=path)
-            )
-
-    _validate_timeout_fields(step.params, issues, path=path)
-
-    if cmd == "wait":
-        has_sec = "seconds" in step.params
-        has_until = "until" in step.params
-        if not has_sec and not has_until:
-            issues.append(
-                ValidationIssue("error", "'wait' requires 'seconds' and/or 'until'", path=path)
-            )
-        if has_until:
-            issues.extend(
-                ValidationIssue("error", msg, path=path)
-                for msg in validate_condition_expr(str(step.params["until"]), path=path)
-            )
+    return errors
 
 
-def _validate_if(step: IfStep, issues: list[ValidationIssue]) -> None:
-    path = step.path or f"step[{step.step_index}]"
-    if not str(step.when or "").strip():
-        issues.append(ValidationIssue("error", "'if' missing 'when' condition", path=path))
-    else:
-        issues.extend(
-            ValidationIssue("error", msg, path=path)
-            for msg in validate_condition_expr(step.when, path=f"{path}/when")
-        )
-    if not step.then_steps:
-        issues.append(ValidationIssue("error", "'if.then' must not be empty", path=f"{path}/then"))
-    else:
-        _walk_steps(step.then_steps, issues, parent_path=f"{path}/then")
+def _validate_if(step: IfStep, *, known_vars: set[str]) -> list[str]:
+    errors: list[str] = []
+    errors.extend(
+        validate_condition(step.when, script_vars=_vars_dict(known_vars), path=f"{step.path}:when")
+    )
+    errors.extend(
+        _validate_steps(step.then_steps, known_vars=known_vars, path=f"{step.path}:then")
+    )
     if step.else_steps:
-        _walk_steps(step.else_steps, issues, parent_path=f"{path}/else")
+        errors.extend(
+            _validate_steps(step.else_steps, known_vars=known_vars, path=f"{step.path}:else")
+        )
+    return errors
 
 
-def _validate_loop(step: LoopStep, issues: list[ValidationIssue]) -> None:
-    path = step.path or f"step[{step.step_index}]"
+def _validate_loop(step: LoopStep, *, known_vars: set[str]) -> list[str]:
+    errors: list[str] = []
     if not step.steps:
-        issues.append(ValidationIssue("error", "'loop.steps' must not be empty", path=path))
-    else:
-        _walk_steps(step.steps, issues, parent_path=f"{path}/steps")
-
-    if step.max_iter is None and step.while_expr is None:
-        issues.append(
-            ValidationIssue(
-                "error",
-                "'loop' requires 'max' and/or 'while' (v1: set max to bound iterations)",
-                path=path,
+        errors.append(f"{step.path}: loop must not be empty")
+    if step.while_cond is not None:
+        errors.extend(
+            validate_condition(
+                step.while_cond,
+                script_vars=_vars_dict(known_vars),
+                path=f"{step.path}:while",
             )
         )
     if step.max_iter is not None and step.max_iter < 1:
-        issues.append(ValidationIssue("error", "'loop.max' must be >= 1", path=path))
-    if step.while_expr is not None:
-        issues.extend(
-            ValidationIssue("error", msg, path=path)
-            for msg in validate_condition_expr(step.while_expr, path=f"{path}/while")
-        )
+        errors.append(f"{step.path}: loop.max must be >= 1")
+    errors.extend(_validate_steps(step.steps, known_vars=known_vars, path=f"{step.path}:steps"))
+    return errors
 
 
-def _validate_timeout_fields(params: dict[str, Any], issues: list[ValidationIssue], *, path: str) -> None:
-    if "timeout" not in params:
-        return
-    val = params["timeout"]
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        issues.append(
-            ValidationIssue("error", f"'timeout' must be number, got {type(val).__name__}", path=path)
-        )
+def _validate_command_step(step: CommandStep, *, known_vars: set[str]) -> list[str]:
+    errors: list[str] = []
+    errors.extend(validate_command_params(step.command, step.params))
+
+    if step.command in TRIGGER_KINDS:
+        errors.append(f"{step.path}: trigger kind used as command")
+
+    if step.command == "wait":
+        errors.extend(_validate_wait(step))
+    if step.command == "assert":
+        errors.extend(_validate_assert_when(step, known_vars=known_vars))
+    if step.command in ("increment", "clear_var"):
+        v = step.params.get("var")
+        if v and str(v) not in known_vars:
+            errors.append(f"{step.path}: unknown variable '{v}'")
+    errors.extend(_check_var_refs(step.params, known_vars=known_vars, path=step.path))
+
+    if step.command in ("if",):
+        pass  # handled as IfStep
+
+    return errors
+
+
+def _validate_wait(step: CommandStep) -> list[str]:
+    errors: list[str] = []
+    p = step.params
+    has_sec = "sec" in p
+    has_until = "until" in p
+    if not has_sec and not has_until:
+        errors.append(f"{step.path}: wait requires 'sec' or 'until'")
+    if has_until:
+        u = p["until"]
+        if isinstance(u, str):
+            errors.append(f"{step.path}: wait.until must be structured condition")
+        elif isinstance(u, dict):
+            try:
+                cond = parse_condition(u, path=f"{step.path}:until")
+                errors.extend(
+                    validate_condition(cond, script_vars={}, path=f"{step.path}:until")
+                )
+            except ConditionParseError as e:
+                errors.append(str(e))
+    if "timeout" in p:
+        t = p["timeout"]
+        if not isinstance(t, (int, float)) or isinstance(t, bool):
+            errors.append(f"{step.path}: timeout must be a number")
+    return errors
+
+
+def _validate_assert_when(step: CommandStep, *, known_vars: set[str]) -> list[str]:
+    errors: list[str] = []
+    w = step.params.get("when")
+    if isinstance(w, str):
+        errors.append(f"{step.path}: assert.when must be structured condition")
+        return errors
+    if isinstance(w, dict):
+        try:
+            cond = parse_condition(w, path=f"{step.path}:when")
+            errors.extend(
+                validate_condition(cond, script_vars=_vars_dict(known_vars), path=f"{step.path}:when")
+            )
+        except ConditionParseError as e:
+            errors.append(str(e))
+    else:
+        errors.append(f"{step.path}: assert missing structured when")
+    return errors
+
+
+def _check_var_refs(params: dict[str, Any], *, known_vars: set[str], path: str) -> list[str]:
+    errors: list[str] = []
+    for key, val in params.items():
+        if key.endswith("_var") or key == "item_var":
+            name = str(val).strip()
+            if name and name not in known_vars:
+                errors.append(f"{path}: unknown variable '{name}' (param {key})")
+        if key == "var" and isinstance(val, str):
+            pass
+    return errors
+
+
+def _vars_dict(keys: set[str]) -> dict[str, Any]:
+    return {k: True for k in keys}

@@ -1,33 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Script DSL: YAML parse, validate, dry-run only (P7-A)."""
-from .commands import (
-    COMMANDS,
-    CN_TO_EN,
-    FORBIDDEN_COMMANDS,
-    build_intent,
-    normalize_command_name,
-)
+"""Script DSL: parse → validate → dry-run (P7-B; no runtime execution)."""
+from .commands import COMMAND_REGISTRY, CATEGORY_LABELS, commands_by_category
 from .dry_run import dry_run_document
-from .parser import ScriptParseError, parse_file, parse_yaml
-from .schema import CommandStep, IfStep, LoopStep, ScriptDocument, ScriptIntent
-from .validator import ValidationIssue, ValidationResult, validate_document
+from .parser import ScriptParseError, parse_yaml_file, parse_yaml_text
+from .validator import ValidationError, validate_document
 
 __all__ = [
-    "COMMANDS",
-    "CN_TO_EN",
-    "FORBIDDEN_COMMANDS",
-    "CommandStep",
-    "IfStep",
-    "LoopStep",
-    "ScriptDocument",
-    "ScriptIntent",
+    "COMMAND_REGISTRY",
+    "CATEGORY_LABELS",
     "ScriptParseError",
-    "ValidationIssue",
-    "ValidationResult",
-    "build_intent",
+    "ValidationError",
+    "commands_by_category",
     "dry_run_document",
-    "normalize_command_name",
-    "parse_file",
-    "parse_yaml",
+    "parse_yaml_file",
+    "parse_yaml_text",
     "validate_document",
 ]

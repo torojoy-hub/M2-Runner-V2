@@ -32,3 +32,7 @@ Each feature must include:
 - Pointer chain
 - Verification evidence
 - Crash/freeze risk
+- Thread requirement: `MAIN_THREAD_REQUIRED` | `PIPE_THREAD_SAFE` | `READ_ONLY`
+- Automation readiness (capped pre–TimerProc refactor): `READY` | `PARTIAL` | `NOT_READY`
+
+See addendum: `reverse/evidence/current_memory_contracts.md` § **R-001 Addendum — Thread safety**.

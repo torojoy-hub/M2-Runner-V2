@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Parse script YAML into ScriptDocument AST (no execution, no eval)."""
+"""YAML script parser (read-only; no eval)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,172 +7,382 @@ from typing import Any
 
 import yaml
 
-from .commands import CONTROL_COMMANDS, normalize_command_name
-from .schema import CommandStep, IfStep, LoopStep, ScriptDocument, WatchdogConfig
+from .commands import FORBIDDEN_COMMANDS, is_known_command
+from .conditions import ConditionParseError, TRIGGER_KINDS, parse_condition
+from .schema import (
+    CommandStep,
+    ElseStep,
+    IfStep,
+    LoopStep,
+    ScriptDocument,
+    TriggerHandler,
+    WatchdogConfig,
+)
 
 
 class ScriptParseError(Exception):
-    def __init__(self, message: str, *, path: str = "") -> None:
-        self.path = path
-        super().__init__(message)
+    def __init__(self, errors: list[str]):
+        self.errors = errors
+        super().__init__("; ".join(errors))
 
 
-def load_yaml_text(text: str) -> Any:
+def parse_yaml_text(text: str, *, source: str = "<string>") -> ScriptDocument:
     try:
-        return yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ScriptParseError(f"invalid YAML: {exc}") from exc
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ScriptParseError([f"{source}: YAML error: {e}"]) from e
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ScriptParseError([f"{source}: root must be a mapping"])
+    return parse_document(raw, source=source)
 
 
-def load_yaml_file(path: str | Path) -> Any:
+def parse_yaml_file(path: str | Path) -> ScriptDocument:
     p = Path(path)
-    if not p.is_file():
-        raise ScriptParseError(f"file not found: {p}")
-    return load_yaml_text(p.read_text(encoding="utf-8"))
+    text = p.read_text(encoding="utf-8")
+    return parse_yaml_text(text, source=str(p))
 
 
-def parse_document(data: Any, *, source: str = "") -> ScriptDocument:
-    if not isinstance(data, dict):
-        raise ScriptParseError("script root must be a mapping", path=source)
+def parse_document(raw: dict[str, Any], *, source: str) -> ScriptDocument:
+    errors: list[str] = []
+    vars_map: dict[str, Any] = {}
+    if "vars" in raw:
+        v = raw["vars"]
+        if not isinstance(v, dict):
+            errors.append(f"{source}: vars must be a mapping")
+        else:
+            vars_map = dict(v)
 
-    name = str(data.get("name", "") or "")
-    version = int(data.get("version", 1) or 1)
-    role = str(data.get("role", "") or "")
+    default_trigger: dict[str, Any] = {}
+    if "trigger" in raw:
+        t = raw["trigger"]
+        if isinstance(t, dict):
+            default_trigger = dict(t)
+        else:
+            errors.append(f"{source}: trigger must be a mapping")
 
     watchdog = None
-    wd = data.get("watchdog")
-    if isinstance(wd, dict):
-        watchdog = WatchdogConfig(
-            no_action_sec=float(wd.get("no_action_sec", 30)),
-            action=str(wd.get("action", "restart_script")),
-        )
+    if "watchdog" in raw:
+        wd = raw["watchdog"]
+        if isinstance(wd, dict):
+            watchdog = WatchdogConfig(
+                no_action_sec=float(wd.get("no_action_sec", 30)),
+                action=str(wd.get("action", "restart_script")),
+            )
+        else:
+            errors.append(f"{source}: watchdog must be a mapping")
 
-    raw_steps = data.get("steps")
-    if raw_steps is None:
-        raise ScriptParseError("missing 'steps' list", path=source)
-    if not isinstance(raw_steps, list):
-        raise ScriptParseError("'steps' must be a list", path=source)
-
-    steps = _parse_steps(raw_steps, path=f"{source}/steps")
-    meta = {k: v for k, v in data.items() if k not in ("name", "version", "role", "watchdog", "steps")}
-    return ScriptDocument(
-        name=name,
-        version=version,
-        role=role,
+    doc = ScriptDocument(
+        name=str(raw.get("name", "")),
+        version=int(raw.get("version", 1) or 1),
+        role=str(raw.get("role", "")),
+        vars=vars_map,
+        default_trigger=default_trigger,
         watchdog=watchdog,
-        steps=steps,
-        meta=meta,
+        meta={"source": source},
+    )
+
+    steps_raw = raw.get("steps")
+    if steps_raw is not None:
+        if not isinstance(steps_raw, list):
+            errors.append(f"{source}: steps must be a list")
+        else:
+            doc.steps = _parse_steps_list(
+                steps_raw,
+                vars_map=vars_map,
+                path=f"{source}:steps",
+                errors=errors,
+            )
+
+    triggers_raw = raw.get("triggers")
+    if triggers_raw is not None:
+        if not isinstance(triggers_raw, list):
+            errors.append(f"{source}: triggers must be a list")
+        else:
+            for i, block in enumerate(triggers_raw):
+                _parse_trigger_block(
+                    block,
+                    index=i,
+                    vars_map=vars_map,
+                    doc=doc,
+                    path=f"{source}:triggers[{i}]",
+                    errors=errors,
+                )
+
+    if errors:
+        raise ScriptParseError(errors)
+    return doc
+
+
+def _parse_trigger_block(
+    block: Any,
+    *,
+    index: int,
+    vars_map: dict[str, Any],
+    doc: ScriptDocument,
+    path: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(block, dict):
+        errors.append(f"{path}: trigger block must be a mapping")
+        return
+    when_raw = block.get("when")
+    if when_raw is None:
+        errors.append(f"{path}: missing 'when'")
+        return
+    try:
+        when = parse_condition(when_raw, path=f"{path}:when")
+    except ConditionParseError as e:
+        errors.append(str(e))
+        return
+    do_raw = block.get("do", [])
+    if not isinstance(do_raw, list):
+        errors.append(f"{path}: do must be a list")
+        do_steps: list[Any] = []
+    else:
+        do_steps = _parse_steps_list(
+            do_raw,
+            vars_map=vars_map,
+            path=f"{path}:do",
+            errors=errors,
+        )
+    doc.trigger_handlers.append(
+        TriggerHandler(index=index, when=when, do_steps=do_steps, path=path)
     )
 
 
-def parse_yaml(text: str, *, source: str = "<string>") -> ScriptDocument:
-    return parse_document(load_yaml_text(text), source=source)
-
-
-def parse_file(path: str | Path) -> ScriptDocument:
-    p = Path(path)
-    return parse_document(load_yaml_file(p), source=str(p))
-
-
-def _parse_steps(items: list[Any], *, path: str) -> list[Any]:
+def _parse_steps_list(
+    items: list[Any],
+    *,
+    vars_map: dict[str, Any],
+    path: str,
+    errors: list[str],
+) -> list[Any]:
     out: list[Any] = []
     for i, item in enumerate(items):
-        out.append(_parse_step_item(item, index=i, path=f"{path}[{i}]"))
+        step_path = f"{path}[{i}]"
+        step = _parse_step(item, step_index=i, vars_map=vars_map, path=step_path, errors=errors)
+        if step is not None:
+            out.append(step)
     return out
 
 
-def _parse_step_item(item: Any, *, index: int, path: str) -> Any:
+def _parse_step(
+    item: Any,
+    *,
+    step_index: int,
+    vars_map: dict[str, Any],
+    path: str,
+    errors: list[str],
+) -> Any | None:
+    if item is None:
+        return None
     if isinstance(item, str):
-        cmd = normalize_command_name(item)
-        if cmd in CONTROL_COMMANDS:
-            raise ScriptParseError(f"control command '{cmd}' requires a mapping body", path=path)
-        return CommandStep(step_index=index, command=cmd, params={}, path=path)
-
-    if isinstance(item, (int, float)) and not isinstance(item, bool):
-        # Shorthand: `- 5` as wait seconds (discouraged but parseable)
-        return CommandStep(
-            step_index=index,
-            command="wait",
-            params={"seconds": float(item)},
-            path=path,
-        )
+        cmd = item.strip()
+        if cmd in FORBIDDEN_COMMANDS:
+            errors.append(f"{path}: forbidden command '{cmd}'")
+            return None
+        if cmd in TRIGGER_KINDS:
+            errors.append(
+                f"{path}: '{cmd}' is a trigger kind, not a command; use in if/when"
+            )
+            return None
+        if not is_known_command(cmd):
+            errors.append(f"{path}: unknown command '{cmd}'")
+            return None
+        return CommandStep(step_index=step_index, command=cmd, params={}, path=path)
 
     if not isinstance(item, dict):
-        raise ScriptParseError(f"step must be string or mapping, got {type(item).__name__}", path=path)
-    if len(item) != 1:
-        raise ScriptParseError("step mapping must have exactly one command key", path=path)
+        errors.append(f"{path}: step must be a string or mapping")
+        return None
 
-    key, body = next(iter(item.items()))
-    cmd = normalize_command_name(str(key))
+    if len(item) != 1:
+        keys = list(item.keys())
+        errors.append(f"{path}: step must have exactly one command key, got {keys}")
+        return None
+
+    cmd, payload = next(iter(item.items()))
+    cmd = str(cmd).strip()
+
+    if cmd in FORBIDDEN_COMMANDS:
+        errors.append(f"{path}: forbidden command '{cmd}'")
+        return None
+    if cmd in TRIGGER_KINDS:
+        errors.append(f"{path}: '{cmd}' is a trigger kind, not a command")
+        return None
 
     if cmd == "if":
-        return _parse_if(index, body, path=path)
+        return _parse_if(payload, step_index=step_index, vars_map=vars_map, path=path, errors=errors)
+    if cmd == "else":
+        return _parse_else(payload, step_index=step_index, vars_map=vars_map, path=path, errors=errors)
     if cmd == "loop":
-        return _parse_loop(index, body, path=path)
+        return _parse_loop(payload, step_index=step_index, vars_map=vars_map, path=path, errors=errors)
+    if cmd == "wait":
+        params = _normalize_wait(payload, path=path, errors=errors)
+        if not is_known_command("wait"):
+            errors.append(f"{path}: unknown command 'wait'")
+            return None
+        return CommandStep(step_index=step_index, command="wait", params=params, path=path)
 
-    if cmd in CONTROL_COMMANDS:
-        raise ScriptParseError(f"unexpected control '{cmd}'", path=path)
+    if not is_known_command(cmd):
+        errors.append(f"{path}: unknown command '{cmd}'")
+        return None
 
-    params = _normalize_params(body)
-    return CommandStep(step_index=index, command=cmd, params=params, path=path)
+    params = _normalize_params(payload, cmd=cmd, path=path, errors=errors)
+    return CommandStep(step_index=step_index, command=cmd, params=params, path=path)
 
 
-def _parse_if(index: int, body: Any, *, path: str) -> IfStep:
-    if not isinstance(body, dict):
-        raise ScriptParseError("'if' body must be a mapping", path=path)
-    when = body.get("when")
-    if when is None:
-        raise ScriptParseError("'if' requires 'when'", path=path)
-    then_raw = body.get("then")
-    if then_raw is None:
-        raise ScriptParseError("'if' requires 'then' steps", path=path)
-    if not isinstance(then_raw, list):
-        raise ScriptParseError("'if.then' must be a list", path=f"{path}/then")
-    else_raw = body.get("else")
+def _parse_if(
+    payload: Any,
+    *,
+    step_index: int,
+    vars_map: dict[str, Any],
+    path: str,
+    errors: list[str],
+) -> IfStep | None:
+    if not isinstance(payload, dict):
+        errors.append(f"{path}: if requires a mapping")
+        return None
+    when_raw = payload.get("when")
+    if when_raw is None:
+        errors.append(f"{path}: if missing 'when'")
+        return None
+    try:
+        when = parse_condition(when_raw, path=f"{path}:when")
+    except ConditionParseError as e:
+        errors.append(str(e))
+        return None
+    then_raw = payload.get("then", [])
+    else_raw = payload.get("else")
+    then_steps: list[Any] = []
+    if then_raw is not None:
+        if not isinstance(then_raw, list):
+            errors.append(f"{path}: if.then must be a list")
+        else:
+            then_steps = _parse_steps_list(
+                then_raw, vars_map=vars_map, path=f"{path}:then", errors=errors
+            )
     else_steps: list[Any] = []
     if else_raw is not None:
         if not isinstance(else_raw, list):
-            raise ScriptParseError("'if.else' must be a list", path=f"{path}/else")
-        else_steps = _parse_steps(else_raw, path=f"{path}/else")
+            errors.append(f"{path}: if.else must be a list")
+        else:
+            else_steps = _parse_steps_list(
+                else_raw, vars_map=vars_map, path=f"{path}:else", errors=errors
+            )
     return IfStep(
-        step_index=index,
-        when=str(when),
-        then_steps=_parse_steps(then_raw, path=f"{path}/then"),
+        step_index=step_index,
+        when=when,
+        then_steps=then_steps,
         else_steps=else_steps,
         path=path,
     )
 
 
-def _parse_loop(index: int, body: Any, *, path: str) -> LoopStep:
-    if not isinstance(body, dict):
-        raise ScriptParseError("'loop' body must be a mapping", path=path)
-    inner = body.get("steps")
-    if inner is None:
-        raise ScriptParseError("'loop' requires 'steps'", path=path)
-    if not isinstance(inner, list):
-        raise ScriptParseError("'loop.steps' must be a list", path=f"{path}/steps")
-    max_iter = body.get("max")
-    max_i = int(max_iter) if max_iter is not None else None
-    while_raw = body.get("while")
-    while_expr = None
-    if while_raw is not None:
-        while_expr = str(while_raw)
+def _parse_else(
+    payload: Any,
+    *,
+    step_index: int,
+    vars_map: dict[str, Any],
+    path: str,
+    errors: list[str],
+) -> ElseStep | None:
+    if payload is None:
+        steps_raw: list[Any] = []
+    elif isinstance(payload, list):
+        steps_raw = payload
+    elif isinstance(payload, dict):
+        steps_raw = payload.get("steps", [])
+        if not isinstance(steps_raw, list):
+            errors.append(f"{path}: else.steps must be a list")
+            steps_raw = []
+    else:
+        errors.append(f"{path}: else must be a list or mapping with steps")
+        return None
+    steps = _parse_steps_list(steps_raw, vars_map=vars_map, path=f"{path}:steps", errors=errors)
+    return ElseStep(step_index=step_index, steps=steps, path=path)
+
+
+def _parse_loop(
+    payload: Any,
+    *,
+    step_index: int,
+    vars_map: dict[str, Any],
+    path: str,
+    errors: list[str],
+) -> LoopStep | None:
+    max_iter: int | None = None
+    while_cond = None
+    steps_raw: list[Any] = []
+
+    if isinstance(payload, dict):
+        if "max" in payload:
+            try:
+                max_iter = int(payload["max"])
+            except (TypeError, ValueError):
+                errors.append(f"{path}: loop.max must be an integer")
+        if "while" in payload:
+            w = payload["while"]
+            if isinstance(w, str):
+                errors.append(
+                    f"{path}: free-form while expression not allowed; use structured condition"
+                )
+            else:
+                try:
+                    while_cond = parse_condition(w, path=f"{path}:while")
+                except ConditionParseError as e:
+                    errors.append(str(e))
+        steps_raw = payload.get("steps", [])
+        if not isinstance(steps_raw, list):
+            errors.append(f"{path}: loop.steps must be a list")
+            steps_raw = []
+    elif isinstance(payload, list):
+        steps_raw = payload
+    else:
+        errors.append(f"{path}: loop must be a mapping or list")
+        return None
+
+    steps = _parse_steps_list(steps_raw, vars_map=vars_map, path=f"{path}:steps", errors=errors)
     return LoopStep(
-        step_index=index,
-        steps=_parse_steps(inner, path=f"{path}/steps"),
-        max_iter=max_i,
-        while_expr=while_expr,
+        step_index=step_index,
+        steps=steps,
+        max_iter=max_iter,
+        while_cond=while_cond,
         path=path,
     )
 
 
-def _normalize_params(body: Any) -> dict[str, Any]:
-    if body is None:
+def _normalize_wait(payload: Any, *, path: str, errors: list[str]) -> dict[str, Any]:
+    if payload is None:
         return {}
-    if isinstance(body, dict):
-        return dict(body)
-    if isinstance(body, (int, float)) and not isinstance(body, bool):
-        return {"seconds": float(body)}
-    if isinstance(body, str):
-        return {"value": body}
-    raise ScriptParseError(f"params must be mapping or scalar, got {type(body).__name__}")
+    if isinstance(payload, (int, float)) and not isinstance(payload, bool):
+        return {"sec": float(payload)}
+    if not isinstance(payload, dict):
+        errors.append(f"{path}: wait must be a number or mapping")
+        return {}
+    params = dict(payload)
+    if "seconds" in params and "sec" not in params:
+        params["sec"] = params.pop("seconds")
+    if "until" in params and isinstance(params["until"], str):
+        errors.append(f"{path}: wait.until must be structured condition, not string")
+    return params
+
+
+def _normalize_params(payload: Any, *, cmd: str, path: str, errors: list[str]) -> dict[str, Any]:
+    if payload is None:
+        return {}
+    if isinstance(payload, (str, int, float, bool)):
+        if cmd == "log":
+            return {"message": str(payload)}
+        if cmd == "set":
+            errors.append(f"{path}: set requires mapping with var and value")
+            return {}
+        return {"value": payload}
+    if not isinstance(payload, dict):
+        errors.append(f"{path}: {cmd} params must be a mapping")
+        return {}
+    params = dict(payload)
+    if cmd == "assert" and "when" in params and isinstance(params["when"], str):
+        errors.append(f"{path}: assert.when must be structured condition, not string")
+    return params

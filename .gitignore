@@ -3,11 +3,6 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
-*.lib
-*.exp
-*.obj
-*.ilk
-*.pdb
 
 # Virtual environment
 .venv/
@@ -20,16 +15,22 @@ env/
 .idea/
 *.sln
 *.suo
+*.swp
+*.swo
+*~
 
-# Build output
-m2_attack_dll/m2_attack_dll.dll
-m2_attack_dll/m2_attack_dll2.dll
-m2_attack_dll/m2_attack_dll3.dll
-m2_attack_dll/m2_attack_dll.exp
-m2_attack_dll/m2_attack_dll.lib
-m2_attack_dll/m2_attack_dll.obj
+# Build output — DLL compiled artifacts
+m2_attack_dll/*.dll
+m2_attack_dll/*.exp
+m2_attack_dll/*.lib
+m2_attack_dll/*.obj
+m2_attack_dll/*.ilk
+m2_attack_dll/*.pdb
 
-# User data (keep in repo but don't overwrite on update)
+# libmem static library (root level)
+/libmem.lib
+
+# User data (keep dir structure, don't overwrite user config)
 configs/runner_v2_config.json
 
 # Release build
@@ -44,6 +45,23 @@ logs/
 .update_backup/
 update_*.zip
 
-# Temp screenshots
+# Temp screenshots and captures
 *.bmp
 *.png
+_current_quiz_*.png
+
+# OS files
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# Trae/Cursor workspace
+.trae-cn/
+
+# Docs reports (temporary, not for PR)
+docs/CODE_AUDIT.md
+docs/DEEPSEEK_INTEGRATION_AUDIT.md
+docs/DOC_INDEX.md
+docs/RELEASE_CHECKLIST.md
+docs/TARGETING_TIER_REVIEW.diff
+docs/TRAE_HYGIENE_REPORT.md

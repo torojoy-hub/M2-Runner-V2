@@ -30,6 +30,12 @@ class PickupHelper:
         self._low_space_log_at = 0.0
 
     def setup_shellcode(self, mem: Any, writer: Any = None) -> None:
+        cfg = getattr(mem, "cfg", {}) or {} if mem else {}
+        if not bool(cfg.get("pickup_use_remote_shellcode", False)):
+            self.log(
+                "[V2_PICKUP_SHELL] remote shellcode disabled — DLL internal pickup only"
+            )
+            return
         if self._shellcode_addr or not mem or not mem.pid:
             return
         pid = int(mem.pid)
@@ -91,7 +97,7 @@ class PickupHelper:
 
     def auto_pickup_allowed(self, gw: Any, cfg: dict, now: float | None = None) -> bool:
         """背包空余 >= pickup_min_free_slots 时才允许调度自动拾取。"""
-        if not bool(cfg.get("auto_pickup_enabled", True)):
+        if not bool(cfg.get("auto_pickup_enabled", False)):
             return False
         return self._inventory_has_free_slots(gw, cfg, now or time.time())
 
@@ -106,7 +112,10 @@ class PickupHelper:
         item_block_names = cfg.get("item_block_names", []) or []
         max_dist_sq = int(cfg.get("pickup_max_dist_sq", 250000))
         max_try = max(1, int(cfg.get("pickup_max_attempts", 3)))
-        verify_delay = float(cfg.get("pickup_verify_delay_sec", 0.25))
+        verify_delay = min(
+            float(cfg.get("pickup_verify_delay_sec", 0.25)),
+            float(cfg.get("pickup_verify_delay_max_sec", 0.12)),
+        )
 
         try:
             ground = gw.scan_ground_items()

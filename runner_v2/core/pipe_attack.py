@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Shared DLL pipe attack path (PipeGateway + RpmAttackGateway tests)."""
+"""Shared DLL pipe attack — frozen mainline: timer_wrapper_0522 only (no fallback)."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass
 from typing import Any
 
+from ..m2_pipe_client import STATUS_BUSY
 from .contracts.types import AttackProof, AttackResult
 
 
@@ -14,35 +16,52 @@ class PipeAttackCounters:
     attacks_fail: int = 0
 
 
-@dataclass
-class PipeAttackModeState:
-    direct_mode_set: bool = False
-
-
 def perform_pipe_attack(
     client: Any,
     target_id: int,
     skill_id: int = 0,
     flag: int = 0,
     *,
-    mode_state: PipeAttackModeState | None = None,
     counters: PipeAttackCounters | None = None,
+    attack_path: str | None = None,
+    cfg: dict | None = None,
 ) -> AttackResult:
+    """Python -> client.attack() -> M2_CMD_ATTACK -> TimerProc wrapper 0x292F50 (no fallback)."""
+    _ = (attack_path, cfg)
     tid = int(target_id) & 0xFFFFFFFF
-    state = mode_state or PipeAttackModeState()
-    try:
-        if not state.direct_mode_set and hasattr(client, "set_attack_mode"):
-            client.set_attack_mode(1)
-            state.direct_mode_set = True
-        rsp = client.attack_direct_now(tid, int(skill_id), int(flag))
-    except OSError as exc:
+    busy_sleep_sec = 0.05
+    max_busy_attempts = 8
+    rsp = None
+    last_exc: Exception | None = None
+    for attempt in range(max_busy_attempts):
+        try:
+            attack_call = getattr(client, "attack", None)
+            if not callable(attack_call):
+                if counters:
+                    counters.attacks_fail += 1
+                return AttackResult(
+                    ok=False,
+                    detail="attack_not_available",
+                    proof=AttackProof.TARGET_LOCK_ONLY,
+                )
+            rsp = attack_call(tid, int(skill_id), int(flag))
+            last_exc = None
+        except OSError as exc:
+            last_exc = exc
+            break
+        except Exception as exc:
+            last_exc = exc
+            break
+        if rsp is not None and getattr(rsp, "busy", False):
+            if attempt + 1 < max_busy_attempts:
+                time.sleep(busy_sleep_sec)
+                continue
+        break
+
+    if last_exc is not None:
         if counters:
             counters.attacks_fail += 1
-        return AttackResult(ok=False, detail=f"pipe_error:{exc}", proof=AttackProof.TARGET_LOCK_ONLY)
-    except Exception as exc:
-        if counters:
-            counters.attacks_fail += 1
-        return AttackResult(ok=False, detail=f"pipe_error:{exc}", proof=AttackProof.TARGET_LOCK_ONLY)
+        return AttackResult(ok=False, detail=f"pipe_error:{last_exc}", proof=AttackProof.TARGET_LOCK_ONLY)
 
     if rsp is None:
         if counters:
@@ -56,6 +75,10 @@ def perform_pipe_attack(
         if counters:
             counters.attacks_fail += 1
         return AttackResult(ok=False, detail="pipe_not_ready", proof=AttackProof.TARGET_LOCK_ONLY)
+    if getattr(rsp, "busy", False) or int(getattr(rsp, "status", -1)) == STATUS_BUSY:
+        if counters:
+            counters.attacks_fail += 1
+        return AttackResult(ok=False, detail="pipe_busy", proof=AttackProof.TARGET_LOCK_ONLY)
 
     ok = bool(getattr(rsp, "ok", False))
     if counters:
@@ -68,5 +91,5 @@ def perform_pipe_attack(
         ok=ok,
         return_code=int(rc) if rc is not None else None,
         proof=AttackProof.HP_DROP if ok else AttackProof.TARGET_LOCK_ONLY,
-        detail="pipe_direct" if ok else f"pipe_status={getattr(rsp, 'status', '?')}",
+        detail="timer_wrapper_0522" if ok else f"pipe_status={getattr(rsp, 'status', '?')}",
     )

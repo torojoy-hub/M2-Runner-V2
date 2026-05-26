@@ -3,31 +3,19 @@
  *
  * M2 Runner V2 - DLL 内部通道 (攻击 + 内存读取)
  *
- * 攻击调用方式: SetTimer (V3)
- *   1. 管道线程收到 ATTACK 命令后，将参数写入共享内存
- *   2. 设置 pending = REQUEST
- *   3. SetTimer 注册的 TimerProc 在游戏主线程消息循环中自然执行
- *   4. TimerProc 检测到 pending 后，在主线程上下文中调用攻击函数
- *   5. 结果写回共享内存，管道线程轮询检测到完成
+ * 攻击 (M2_CMD_ATTACK): 管道线程 inline asm 直调 sub_6538B0，不进 TimerProc。
+ * 其它低频改状态命令: 管道线程投递共享内存，TimerProc 在主线程执行。
  *
- *   优势: 不拦截任何消息，不修改消息流，不会导致游戏卡死
+ * 共享内存 (M2SharedMem):
+ *   pending       IDLE | BUSY | DONE | ERROR
+ *   command_type  M2_CMD_* (BUSY 时有效)
+ *   param1..3     target_id / skill_id / flag 等
+ *   result, error_code, call_count
+ *   pickup_shellcode, quiz_answer 等辅助字段
  *
- * 内存读取: 直接在管道线程中执行（无副作用，不需要主线程上下文）
+ * BUSY 时禁止覆盖未完成请求。超时返回 ERROR 但不重置 BUSY (Timer 完成后变 DONE)。
  *
- * 共享内存布局 (M2SharedMem = 44 bytes; file mapping M2_SHARED_MEM_SIZE = 128):
- *   [0:4]   pending           (volatile LONG) attack/quiz/pickup state machine
- *   [4:8]   target_id         (DWORD)
- *   [8:12]  skill_id          (DWORD)
- *   [12:16] flag              (DWORD)
- *   [16:20] result            (int)  attack return value
- *   [20:24] error_code        (DWORD)
- *   [24:28] call_count        (volatile LONG)
- *   [28:32] reserved          (DWORD)
- *   [32:36] pickup_ground_id  (DWORD)
- *   [36:40] pickup_shellcode  (DWORD)
- *   [40:44] use_item_instance (DWORD)
- *   [44:48] quiz_answer       (DWORD)
- *   (bytes 48..127 reserved in mapping)
+ * 纯读命令 (SCAN/READ/QUIZ_STATE 等) 仍在 PIPE_THREAD 执行。
  */
 
 #ifndef M2_ATTACK_DLL_H
@@ -62,16 +50,23 @@
 #define M2_CMD_TRADE_BUY           20
 #define M2_CMD_TRADE_CHECK         21
 #define M2_CMD_NPC_REPLY           22
-#define M2_CMD_SET_ATTACK_MODE     23
-#define M2_CMD_SET_ATTACK_OFFSET   24
+#define M2_CMD_SET_ATTACK_MODE     23  /* legacy protocol: no-op compatibility */
+#define M2_CMD_SET_ATTACK_OFFSET   24  /* legacy protocol: no-op compatibility */
 #define M2_CMD_SET_RATE_LIMIT      25
-#define M2_CMD_ATTACK_DIRECT_NOW   26  /* 直接调用攻击函数（不经过 SetTimer） */
+#define M2_CMD_ATTACK_DIRECT_NOW   26  /* legacy combat path: pipe-thread direct */
+#define M2_CMD_BUILD_INFO          27  /* read DLL compile/build identity */
 
 #define M2_STATUS_OK              0
 #define M2_STATUS_ERROR           1
 #define M2_STATUS_RATE_LIMITED    2
 #define M2_STATUS_NOT_READY       3
 #define M2_STATUS_NO_QUIZ         4
+#define M2_STATUS_BUSY            5
+
+#define M2_ERR_NONE               0
+#define M2_ERR_TIMEOUT            1
+#define M2_ERR_BUSY               2
+#define M2_ERR_EXCEPTION          3
 
 #define M2_REQ_SIZE          24
 #define M2_RSP_SIZE          16
@@ -81,25 +76,23 @@
 #define M2_GROUND_ITEM_SIZE  24
 #define M2_MAX_GROUND_ITEMS  128
 
-/* 共享内存状态 */
+/* 共享内存状态 (统一队列) */
 #define M2_PENDING_IDLE             0
-#define M2_PENDING_REQUEST          1
+#define M2_PENDING_BUSY             1
 #define M2_PENDING_DONE             2
 #define M2_PENDING_ERROR            3
-#define M2_PENDING_PICKUP_REQUEST   4
-#define M2_PENDING_PICKUP_DONE      5
-#define M2_PENDING_USE_ITEM_REQUEST 6
-#define M2_PENDING_USE_ITEM_DONE    7
-#define M2_PENDING_QUIZ_REQUEST     8
-#define M2_PENDING_QUIZ_DONE        9
+/* 兼容旧名 */
+#define M2_PENDING_REQUEST          M2_PENDING_BUSY
+#define M2_PENDING_PICKUP_REQUEST   M2_PENDING_BUSY
+#define M2_PENDING_PICKUP_DONE      M2_PENDING_DONE
+#define M2_PENDING_USE_ITEM_REQUEST M2_PENDING_BUSY
+#define M2_PENDING_USE_ITEM_DONE    M2_PENDING_DONE
+#define M2_PENDING_QUIZ_REQUEST     M2_PENDING_BUSY
+#define M2_PENDING_QUIZ_DONE        M2_PENDING_DONE
 
 /* 共享内存名 */
 #define M2_SHARED_MEM_NAME  "M2RunnerV2_SharedMem_"
 #define M2_SHARED_MEM_SIZE  128
-
-/* 攻击函数模式 */
-#define M2_ATTACK_MODE_WRAPPER  0  /* 00292F50 __stdcall wrapper (default) */
-#define M2_ATTACK_MODE_DIRECT   1  /* 006538B0 thiscall direct (bypass wrapper) */
 
 /* ---- 请求结构 (24 bytes) ---- */
 
@@ -152,6 +145,17 @@ typedef struct {
     DWORD call_count;
 } M2FingerprintResponse;
 
+/* BUILD_INFO response (140 bytes) */
+typedef struct {
+    DWORD magic;
+    DWORD status;
+    DWORD call_count;
+    char  build_date[16];
+    char  build_time[16];
+    char  build_file[32];
+    char  route[64];
+} M2BuildInfoResponse;
+
 typedef struct {
     DWORD magic;
     DWORD status;
@@ -175,18 +179,18 @@ typedef struct {
 
 /* 共享内存结构 */
 typedef struct {
-    volatile LONG pending;    /* 0=idle, 1=pending, 2=done, 3=error, 4=pickup_req, 5=pickup_done, 6=use_item_req, 7=use_item_done */
-    DWORD target_id;
-    DWORD skill_id;
-    DWORD flag;
+    volatile LONG pending;       /* M2_PENDING_* */
+    DWORD target_id;             /* param1 */
+    DWORD skill_id;              /* param2 */
+    DWORD flag;                  /* param3 */
     int   result;
     DWORD error_code;
     volatile LONG call_count;
-    DWORD reserved;
-    DWORD pickup_ground_id;   /* 拾取请求的物品ID */
-    DWORD pickup_shellcode;   /* 由 Python 用 libmem 写入的 shellcode 地址（0=禁用） */
-    DWORD use_item_instance_id; /* 使用物品请求的 instance_id */
-    DWORD quiz_answer;          /* 答题提交：要填入的数字 */
+    volatile LONG command_type;  /* M2_CMD_* while BUSY */
+    DWORD pickup_ground_id;
+    DWORD pickup_shellcode;
+    DWORD use_item_instance_id;
+    DWORD quiz_answer;
 } M2SharedMem;
 
 /* QUIZ_STATE 响应 (40 bytes) */
@@ -239,13 +243,6 @@ typedef struct {
 
 #pragma pack(pop)
 
-/* ---- 攻击函数类型 ---- */
-/* Mode 0: wrapper __stdcall(target_id, skill_id, flag) */
-typedef int (__stdcall *M2AttackFunc)(DWORD target_id, DWORD skill_id, DWORD flag);
-/* Mode 1: direct __stdcall(this, target_id, skill_id, flag)
-   Note: game uses thiscall but we call via inline asm to set ECX correctly */
-typedef int (__stdcall *M2AttackFunc2)(DWORD target_id, DWORD skill_id, DWORD flag);
-
 /* ---- 内存读取辅助 ---- */
 
 static __inline WORD m2_read_u16(BYTE* addr) {
@@ -286,7 +283,6 @@ extern "C" {
 __declspec(dllexport) BOOL M2_StartPipeServer(DWORD pid);
 __declspec(dllexport) void M2_StopPipeServer(void);
 __declspec(dllexport) BOOL M2_IsRunning(void);
-__declspec(dllexport) BOOL M2_SetAttackOffset(DWORD offset);
 __declspec(dllexport) void M2_SetRateLimit(DWORD min_interval_ms, DWORD max_per_minute);
 
 #ifdef __cplusplus

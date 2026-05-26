@@ -1,0 +1,36 @@
+name: 祭祀跟随队长指令
+version: 1
+role: 祭祀
+
+vars:
+  目标X: -3717
+  目标Y: 3320
+
+watchdog:
+  no_action_sec: 30
+  action: restart_script
+
+steps:
+  - loop:
+      max: 10000
+      steps:
+        - listen_chat:
+            channel: team
+            pattern: "祭祀,跟我来\\[(-?\\d+),(-?\\d+)\\]"
+
+        - if:
+            when:
+              type: chat_match
+              pattern: "祭祀,跟我来"
+            then:
+              - route_to:
+                  x: -3717
+                  y: 3320
+                  timeout: 60
+
+              - send_chat:
+                  channel: team
+                  text: "祭祀已到位"
+
+              - checkpoint:
+                  name: priest_arrived

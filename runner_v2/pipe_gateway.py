@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable, TypeVar
 
 from .core.contracts.types import AttackProof, AttackResult, TradeResult
-from .core.pipe_attack import PipeAttackCounters, PipeAttackModeState, perform_pipe_attack
+from .core.pipe_attack import PipeAttackCounters, perform_pipe_attack
 from .core.stage import read_stage
 from .event_bus import DialogSnapshot
 from .log_util import log_exception
@@ -25,7 +25,6 @@ class PipeGateway:
     def __init__(self, mem: Any, log: Callable[[str], None]):
         self.mem = mem
         self.log = log
-        self._attack_mode = PipeAttackModeState()
         self._attack_counters = PipeAttackCounters()
         self._last_rate_limit_log = 0.0
         self._last_pipe_target_id = 0
@@ -50,7 +49,9 @@ class PipeGateway:
         c = self._attack_counters
         return {"attacks_ok": c.attacks_ok, "attacks_fail": c.attacks_fail}
 
-    def write_current_target(self, target_id: int) -> bool:
+    def write_current_target(self, target_id: int, *, force: bool = False) -> bool:
+        if not force and not bool(getattr(self.mem, "cfg", {}).get("attack_write_current_target_enabled", False)):
+            return False
         tid = int(target_id) & 0xFFFFFFFF
         if not tid:
             return False
@@ -94,8 +95,8 @@ class PipeGateway:
             tid,
             int(skill_id),
             int(flag),
-            mode_state=self._attack_mode,
             counters=self._attack_counters,
+            cfg=getattr(self.mem, "cfg", {}) or {},
         )
         if res.detail == "pipe_rate_limited":
             now = time.time()
@@ -107,6 +108,20 @@ class PipeGateway:
     def set_rate_limit(self, min_interval_ms: int, max_per_minute: int) -> bool:
         def _call(c):
             rsp = c.set_rate_limit(int(min_interval_ms), int(max_per_minute))
+            return bool(rsp and getattr(rsp, "ok", False))
+
+        return self._pipe(_call, False)
+
+    def set_attack_mode(self, mode: int) -> bool:
+        def _call(c):
+            rsp = c.set_attack_mode(int(mode))
+            return bool(rsp and getattr(rsp, "ok", False))
+
+        return self._pipe(_call, False)
+
+    def set_attack_offset(self, offset: int) -> bool:
+        def _call(c):
+            rsp = c.set_attack_offset(int(offset))
             return bool(rsp and getattr(rsp, "ok", False))
 
         return self._pipe(_call, False)

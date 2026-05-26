@@ -1,0 +1,46 @@
+name: B号后勤接货出售
+version: 1
+
+vars:
+  售卖NPC: 梁玉
+  待机地图: 大梁城
+  待机X: 2047
+  待机Y: 2299
+
+triggers:
+  - when:
+      type: trade_window_open
+    do:
+      - wait:
+          sec: 2
+          timeout: 20
+
+      - player_trade_confirm:
+          timeout: 5
+
+      - player_trade_wait_done:
+          timeout: 20
+
+      - route_to_npc:
+          name_var: 售卖NPC
+          timeout: 30
+
+      - npc_talk:
+          action: open_shop
+          timeout: 10
+
+      - trade_sell:
+          mode: sell_list
+          items:
+            - 苹果
+            - 木箭
+          timeout: 30
+
+      - route_to:
+          map_var: 待机地图
+          x_var: 待机X
+          y_var: 待机Y
+          timeout: 30
+
+      - checkpoint:
+          name: logistics_idle

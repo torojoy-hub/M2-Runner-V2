@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from .contracts.gateways import AttackGateway
 from .contracts.types import (
@@ -26,7 +26,10 @@ from .combat_movement import CombatMovement
 from .targeting import (
     TIER_RANK,
     TargetingPolicy,
+    _filter_base,
     attach_distances,
+    distance_xy,
+    filter_candidates,
     monster_tier_label,
     pick_target,
     tier_rank,
@@ -106,10 +109,12 @@ class CombatFsm:
         m2_auto_dead_confirm_sec: float = 0.45,
         m2_max_wait_death_sec: float = 8.0,
         m2_auto_stale_hp_sec: float = 4.0,
+        log: Callable[[str], None] | None = None,
     ):
         self._policy = policy or TargetingPolicy()
         self._movement = movement
         self._mem = mem
+        self._log = log
         self._m2_auto_attack = bool(m2_auto_attack_mode)
         self._death_confirm = max(0.05, float(death_confirm_sec))
         self._missing_confirm = max(0.05, float(missing_confirm_sec))
@@ -141,6 +146,7 @@ class CombatFsm:
         self._last_attack_at = 0.0
         self._post_kill_until = 0.0
         self._stall_blacklist: dict[int, float] = {}
+        self._target_none_log_at = 0.0
 
     @property
     def state(self) -> CombatFsmState:
@@ -195,6 +201,10 @@ class CombatFsm:
             dead_reason = self._check_target_finished(snap, now)
             if dead_reason:
                 tid = int(self._ctx.locked_target_id)
+                attacks = int(self._ctx.attack_calls)
+                waited = now - self._ctx.lock_started_at if self._ctx.lock_started_at else 0.0
+                log_reason = self._death_log_label(snap, tid, dead_reason)
+                self._log_death(log_reason, tid, attacks, waited_sec=waited)
                 if tid:
                     self._stall_blacklist[tid] = now + self._kill_blacklist_sec
                 self._reset_lock()
@@ -320,8 +330,15 @@ class CombatFsm:
                 blocked_reason=atk.detail or "attack_failed",
             )
         self._ctx.attack_calls += 1
-        self._ctx.last_seen_hp = int(monster.hp)
-        self._ctx.last_hp_drop_at = now
+        prev_hp = int(self._ctx.last_seen_hp)
+        new_hp = int(row.hp)
+        max_hp = int(row.max_hp or 0)
+        if prev_hp > 0 and new_hp < prev_hp:
+            self._log_progress(int(monster.monster_id), prev_hp, new_hp, max_hp)
+            self._ctx.last_hp_drop_at = now
+        self._ctx.last_seen_hp = new_hp
+        if self._ctx.last_hp_drop_at <= 0:
+            self._ctx.last_hp_drop_at = now
         if self._max_attacks > 0 and self._ctx.attack_calls >= self._max_attacks:
             self._ctx.state = CombatFsmState.WAIT_DEATH
         else:
@@ -383,10 +400,14 @@ class CombatFsm:
         if fresh.monster is None:
             return ""
         new_tier = fresh.reason if fresh.reason in TIER_RANK else monster_tier_label(fresh.monster, tier_pol)
+        if new_tier != "P0":
+            return ""
         locked_row = self._find_monster_with_dist(snap, self._ctx.locked_target_id)
         if locked_row is None:
             return ""
         locked_tier = self._ctx.locked_tier or monster_tier_label(locked_row, tier_pol)
+        if locked_tier == "P0":
+            return ""
         if tier_rank(new_tier) >= tier_rank(locked_tier):
             return ""
         if fresh.monster.monster_id == self._ctx.locked_target_id:
@@ -471,30 +492,118 @@ class CombatFsm:
         self._ctx.missing_since = 0.0
         self._wait_death_warned = False
 
+    def _log_progress(self, target_id: int, old_hp: int, new_hp: int, max_hp: int) -> None:
+        if not self._log:
+            return
+        mx = max_hp if max_hp > 0 else "?"
+        self._log(f"[V2_PROGRESS] id=0x{int(target_id):08X} hp={old_hp}->{new_hp}/{mx}")
+
+    def log_target_none(self, snap: RuntimeSnapshot, reason: str) -> None:
+        """Rate-limited no-target diagnostic (does not change pick logic)."""
+        now = time.time()
+        if now - self._target_none_log_at < 4.0:
+            return
+        self._target_none_log_at = now
+        if not self._log:
+            return
+        px = float(snap.player.x)
+        py = float(snap.player.y)
+        rows = len(snap.monsters)
+        live = self._live_monsters(snap)
+        policy = self._policy_for_tick()
+        with_dist = attach_distances(snap.monsters, px, py) if snap.monsters else []
+        filtered = _filter_base(with_dist, policy) if with_dist else []
+        candidates = filter_candidates(filtered, policy) if filtered else []
+        nearest_id = 0
+        nearest_dist = 999999.0
+        for m in snap.monsters:
+            d = float(m.dist)
+            if d >= 999990.0 or not (d == d):
+                d = distance_xy(px, py, float(m.x), float(m.y))
+            if d < nearest_dist:
+                nearest_dist = d
+                nearest_id = int(m.monster_id)
+        self._log(
+            f"[V2_TARGET_NONE] reason={reason} rows={rows} live={len(live)} "
+            f"candidates={len(candidates)} nearest_id=0x{nearest_id:08X} "
+            f"nearest_dist={nearest_dist:.1f} player=({px:.1f},{py:.1f}) "
+            f"max_dist={float(policy.max_dist):.0f}"
+        )
+
+    def _log_death(self, reason: str, target_id: int, attacks: int, *, waited_sec: float = 0.0) -> None:
+        if not self._log:
+            return
+        extra = f" waited={waited_sec:.1f}s" if waited_sec > 0 else ""
+        self._log(
+            f"[V2_DEATH] reason={reason} id=0x{int(target_id):08X} attacks={int(attacks)}{extra}"
+        )
+
+    def _death_log_label(self, snap: RuntimeSnapshot, target_id: int, reason: str) -> str:
+        if reason in ("target_cleared_timeout", "target_cleared_stale_hp"):
+            return reason
+        row = self._find_monster(snap.monsters, target_id)
+        if row is not None and int(row.hp) <= 0:
+            return "hp_zero"
+        if reason == "target_cleared" and row is None:
+            return "target_gone"
+        return reason
+
+    def _observe_locked_hp(self, snap: RuntimeSnapshot, now: float) -> None:
+        tid = int(self._ctx.locked_target_id)
+        if not tid:
+            return
+        row = self._find_monster(snap.monsters, tid)
+        if row is None:
+            return
+        new_hp = int(row.hp)
+        old_hp = int(self._ctx.last_seen_hp)
+        max_hp = int(row.max_hp or 0)
+        if old_hp > 0 and new_hp < old_hp:
+            self._log_progress(tid, old_hp, new_hp, max_hp)
+            self._ctx.last_hp_drop_at = now
+        self._ctx.last_seen_hp = new_hp
+
     def _poll_locked_target_dead(self) -> str:
-        """M2 auto-attack: poll obj markers every tick, do not wait for radar tree refresh."""
+        """M2 auto: only clear on strong proof (HP / debounced dead with HP drop)."""
         obj = int(self._ctx.locked_obj or 0)
         if not obj or self._mem is None:
             return ""
+        cfg = getattr(self._mem, "cfg", {}) or {}
+        parse_hex = getattr(self._mem, "parse_hex", None)
+        try:
+            hp_off = int(parse_hex(cfg.get("monster_hp_offset", "564"))) if callable(parse_hex) else int(
+                str(cfg.get("monster_hp_offset", "564")), 16
+            )
+            max_off = int(parse_hex(cfg.get("monster_max_hp_offset", "940"))) if callable(parse_hex) else int(
+                str(cfg.get("monster_max_hp_offset", "940")), 16
+            )
+        except (TypeError, ValueError):
+            hp_off, max_off = 0x564, 0x940
+        hp_val = 0
+        max_val = 0
+        if hasattr(self._mem, "read_u32"):
+            hp_raw = self._mem.read_u32(obj + hp_off)
+            max_raw = self._mem.read_u32(obj + max_off)
+            if hp_raw is not None:
+                hp_val = int(hp_raw)
+            if max_raw is not None:
+                max_val = int(max_raw)
+        if hp_val <= 0:
+            return "target_cleared"
+        if max_val > 0 and hp_val > max_val:
+            return "target_cleared"
         is_dead = getattr(self._mem, "is_dead", None)
         if callable(is_dead):
             try:
-                if bool(is_dead(obj)):
+                if bool(is_dead(int(obj))):
+                    last = int(self._ctx.last_seen_hp or 0)
+                    if last > 0 and hp_val >= last:
+                        return ""
                     return "target_cleared"
             except Exception as exc:
                 from ..log_util import log_exception_module
 
                 log_exception_module("[V2_FSM] is_dead poll", exc, key="fsm_poll_dead")
-        cfg = getattr(self._mem, "cfg", {}) or {}
-        hp_off = cfg.get("monster_hp_offset", "564")
-        parse_hex = getattr(self._mem, "parse_hex", None)
-        try:
-            off = int(parse_hex(hp_off)) if callable(parse_hex) else int(str(hp_off), 16)
-        except (TypeError, ValueError):
-            off = 0x564
-        hp = self._mem.read_u32(obj + off) if hasattr(self._mem, "read_u32") else None
-        if hp is not None and int(hp) <= 0:
-            return "target_cleared"
         return ""
 
     def _row_dead(self, row: MonsterRecord) -> bool:
@@ -521,22 +630,43 @@ class CombatFsm:
 
         if self._m2_auto_attack:
             waited = now - self._ctx.lock_started_at
+            row = self._find_monster(snap.monsters, tid)
+            if row is not None:
+                self._observe_locked_hp(snap, now)
+                if self._row_dead(row):
+                    return "target_cleared"
             if waited < self._m2_auto_dead_confirm:
                 return ""
             dead = self._poll_locked_target_dead()
             if dead:
                 return dead
+            if row is None:
+                if self._ctx.missing_since <= 0:
+                    self._ctx.missing_since = now
+                elif now - self._ctx.missing_since >= self._missing_confirm:
+                    return "target_cleared"
+                return ""
+            self._ctx.missing_since = 0.0
             if (
                 self._m2_auto_stale_hp_sec > 0
+                and self._ctx.attack_calls > 0
                 and now - self._ctx.last_hp_drop_at >= self._m2_auto_stale_hp_sec
             ):
                 return "target_cleared_stale_hp"
             if waited >= self._m2_max_wait_death:
                 return "target_cleared_timeout"
+            return ""
 
         row = self._find_monster(snap.monsters, tid)
+        if row is not None:
+            self._observe_locked_hp(snap, now)
         if row is None:
-            return "target_cleared"
+            if self._ctx.missing_since <= 0:
+                self._ctx.missing_since = now
+            elif now - self._ctx.missing_since >= self._missing_confirm:
+                return "target_cleared"
+            return ""
+        self._ctx.missing_since = 0.0
         if self._row_dead(row):
             return "target_cleared"
 
@@ -550,8 +680,32 @@ class CombatFsm:
             and self._ctx.attack_calls >= self._kill_stale_min_attacks
             and now - self._ctx.last_hp_drop_at >= self._kill_stale_hp_sec
         ):
-            return "target_cleared_stale_hp"
+            if self._stale_hp_has_higher_preempt(snap, tid):
+                return "target_cleared_stale_hp"
+            return ""
         return ""
+
+    def _stale_hp_has_higher_preempt(self, snap: RuntimeSnapshot, tid: int) -> bool:
+        """Release lock on stale HP only when a strictly higher-priority target exists."""
+        if not self._preempt_higher_tier or not self._policy.use_priority_tiers:
+            return False
+        tier_pol = self._policy.tier_policy
+        if tier_pol is None:
+            return False
+        locked_row = self._find_monster(snap.monsters, tid)
+        if locked_row is None:
+            return False
+        locked_tier = self._ctx.locked_tier or monster_tier_label(locked_row, tier_pol)
+        pol = self._policy_for_tick(prefer_locked_id=0)
+        fresh = pick_target(snap.monsters, snap.player.x, snap.player.y, pol)
+        if fresh.monster is None:
+            return False
+        new_tier = (
+            fresh.reason
+            if fresh.reason in TIER_RANK
+            else monster_tier_label(fresh.monster, tier_pol)
+        )
+        return tier_rank(new_tier) < tier_rank(locked_tier)
 
     @staticmethod
     def _find_monster(monsters: list[MonsterRecord], target_id: int) -> MonsterRecord | None:
@@ -568,4 +722,3 @@ class CombatFsm:
                 if m.monster_id == target_id:
                     return m
         return self._find_monster(snap.monsters, target_id)
-

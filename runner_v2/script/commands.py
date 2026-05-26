@@ -1,55 +1,29 @@
 # -*- coding: utf-8 -*-
-"""Script command registry: English names, params, Intent mapping (schema only)."""
+"""Command registry — categories per SCRIPT_PLANNING_TEMPLATE (P7-B)."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
+# Category keys (8 classes).
+CAT_FLOW = "flow"
+CAT_COMBAT = "combat"
+CAT_MOVE = "move"
+CAT_NPC_TRADE = "npc_trade"
+CAT_TEAM_CHAT = "team_chat"
+CAT_VARS = "vars"
+CAT_TRIGGER = "trigger"  # condition kinds only — not step commands
+CAT_DEBUG = "debug"
 
-@dataclass(frozen=True)
-class ParamSpec:
-    name: str
-    required: bool = False
-    types: tuple[str, ...] = ("any",)
-    description: str = ""
-
-
-@dataclass(frozen=True)
-class CommandSpec:
-    name_en: str
-    name_zh: str
-    intent_kind: str
-    params: tuple[ParamSpec, ...] = ()
-    success_condition: str = ""
-    default_timeout_sec: float | None = None
-    v1_supported: bool = True
-    notes: str = ""
-
-    def param_map(self) -> dict[str, ParamSpec]:
-        return {p.name: p for p in self.params}
-
-
-# Chinese display name → English command (editor export target).
-CN_TO_EN: dict[str, str] = {
-    "开始战斗": "combat_on",
-    "停止战斗": "combat_off",
-    "回城": "go_home",
-    "跑到坐标": "route_to",
-    "跑到 NPC": "route_to_npc",
-    "NPC 对话": "npc_talk",
-    "购买物品": "trade_buy",
-    "出售物品": "trade_sell",
-    "等待": "wait",
-    "如果": "if",
-    "循环": "loop",
-    "重启脚本": "restart_script",
-    "停止脚本": "stop_script",
-    "设置变量": "set",
-    "记录日志": "log",
-    "等待队友": "wait_teammate",
-    "跟随目标": "follow_target",
-    "监听聊天": "listen_chat",
-    "发送聊天": "send_chat",
+CATEGORY_LABELS: dict[str, str] = {
+    CAT_FLOW: "流程控制类",
+    CAT_COMBAT: "战斗动作类",
+    CAT_MOVE: "移动/地图动作类",
+    CAT_NPC_TRADE: "NPC/交易动作类",
+    CAT_TEAM_CHAT: "队伍/聊天事件类",
+    CAT_VARS: "变量类",
+    CAT_TRIGGER: "触发器类",
+    CAT_DEBUG: "调试/安全类",
 }
 
 FORBIDDEN_COMMANDS: frozenset[str] = frozenset(
@@ -59,297 +33,162 @@ FORBIDDEN_COMMANDS: frozenset[str] = frozenset(
         "write_memory",
         "click",
         "keypress",
-        "use_item_raw",
+        "eval",
+        "exec",
+        "run_shell",
     }
 )
 
-CONTROL_COMMANDS: frozenset[str] = frozenset({"if", "loop"})
 
-COMMANDS: dict[str, CommandSpec] = {}
+@dataclass(frozen=True)
+class CommandSpec:
+    name: str
+    category: str
+    required_params: frozenset[str] = frozenset()
+    optional_params: frozenset[str] = frozenset()
+    timeout_param: bool = True
 
 
-def _reg(spec: CommandSpec) -> CommandSpec:
-    COMMANDS[spec.name_en] = spec
-    return spec
-
-
-_reg(
-    CommandSpec(
-        "combat_on",
-        "开始战斗",
-        "combat.start",
-        success_condition="CombatService.running=true",
-        v1_supported=True,
+def _spec(
+    name: str,
+    category: str,
+    *,
+    required: tuple[str, ...] = (),
+    optional: tuple[str, ...] = (),
+    timeout_param: bool = True,
+) -> CommandSpec:
+    return CommandSpec(
+        name=name,
+        category=category,
+        required_params=frozenset(required),
+        optional_params=frozenset(optional),
+        timeout_param=timeout_param,
     )
-)
-_reg(
-    CommandSpec(
-        "combat_off",
-        "停止战斗",
-        "combat.stop",
-        success_condition="CombatService.running=false",
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "go_home",
-        "回城",
-        "route.go_home",
-        params=(
-            ParamSpec("method", False, ("str",), "hotkey | item"),
-        ),
-        success_condition="map changed to town or home flag",
-        default_timeout_sec=60.0,
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
+
+
+COMMAND_REGISTRY: dict[str, CommandSpec] = {
+    # 1. 流程控制
+    "wait": _spec("wait", CAT_FLOW, optional=("sec", "seconds", "until", "timeout")),
+    "if": _spec("if", CAT_FLOW, required=("when",), optional=("then", "else"), timeout_param=False),
+    "else": _spec("else", CAT_FLOW, optional=("steps",), timeout_param=False),
+    "loop": _spec("loop", CAT_FLOW, optional=("max", "while", "steps"), timeout_param=False),
+    "break": _spec("break", CAT_FLOW, timeout_param=False),
+    "continue": _spec("continue", CAT_FLOW, timeout_param=False),
+    "restart_script": _spec("restart_script", CAT_FLOW, timeout_param=False),
+    "stop_script": _spec("stop_script", CAT_FLOW, timeout_param=False),
+    # 2. 战斗
+    "combat_on": _spec("combat_on", CAT_COMBAT, optional=("mode",)),
+    "combat_off": _spec("combat_off", CAT_COMBAT),
+    "set_target_policy": _spec(
+        "set_target_policy",
+        CAT_COMBAT,
+        required=("policy",),
+        optional=("tier", "radius"),
+    ),
+    # 3. 移动/地图
+    "go_home": _spec("go_home", CAT_MOVE, optional=("method",)),
+    "route_to": _spec(
         "route_to",
-        "跑到坐标",
-        "route.goto",
-        params=(
-            ParamSpec("map", False, ("str",), "target map name"),
-            ParamSpec("x", True, ("int", "float"), "world X"),
-            ParamSpec("y", True, ("int", "float"), "world Y"),
-            ParamSpec("timeout", False, ("int", "float"), "seconds"),
-        ),
-        success_condition="distance to (x,y) within threshold",
-        default_timeout_sec=120.0,
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
+        CAT_MOVE,
+        optional=("map", "x", "y", "map_var", "x_var", "y_var"),
+    ),
+    "route_to_npc": _spec(
         "route_to_npc",
-        "跑到 NPC",
-        "route.goto_npc",
-        params=(
-            ParamSpec("name", True, ("str",), "NPC name"),
-            ParamSpec("timeout", False, ("int", "float"), "seconds"),
-        ),
-        success_condition="NPC dialog in range",
-        default_timeout_sec=120.0,
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "npc_talk",
-        "NPC 对话",
-        "npc.talk",
-        params=(
-            ParamSpec("action", False, ("str",), "e.g. open_shop"),
-            ParamSpec("index", False, ("int",), "menu index"),
-        ),
-        success_condition="NPC UI state matches action",
-        default_timeout_sec=30.0,
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "trade_buy",
-        "购买物品",
-        "trade.buy",
-        params=(
-            ParamSpec("mode", False, ("str",), "keep_count | buy_list"),
-            ParamSpec("items", False, ("dict", "list"), "item -> count"),
-        ),
-        success_condition="inventory counts increased",
-        default_timeout_sec=60.0,
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "trade_sell",
-        "出售物品",
-        "trade.sell",
-        params=(
-            ParamSpec("mode", False, ("str",), "sell_list | sell_all_junk"),
-            ParamSpec("items", False, ("list", "dict"), "items to sell"),
-        ),
-        success_condition="inventory counts decreased",
-        default_timeout_sec=60.0,
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "wait",
-        "等待",
-        "script.wait",
-        params=(
-            ParamSpec("seconds", False, ("int", "float"), "fixed delay"),
-            ParamSpec("until", False, ("str",), "condition expression"),
-            ParamSpec("timeout", False, ("int", "float"), "max wait for until"),
-        ),
-        success_condition="seconds elapsed or until true",
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "if",
-        "如果",
-        "script.if",
-        params=(
-            ParamSpec("when", True, ("str",), "condition expression"),
-            ParamSpec("then", True, ("list",), "nested steps"),
-            ParamSpec("else", False, ("list",), "nested steps"),
-        ),
-        success_condition="branch taken per snapshot",
-        v1_supported=True,
-        notes="Control flow; no Intent until branch chosen at runtime",
-    )
-)
-_reg(
-    CommandSpec(
-        "loop",
-        "循环",
-        "script.loop",
-        params=(
-            ParamSpec("steps", True, ("list",), "nested steps"),
-            ParamSpec("max", False, ("int",), "max iterations (required for v1 validator)"),
-            ParamSpec("while", False, ("str", "bool"), "loop condition"),
-        ),
-        success_condition="max iterations or while false",
-        v1_supported=True,
-        notes="Validator requires non-empty steps; max recommended",
-    )
-)
-_reg(
-    CommandSpec(
-        "restart_script",
-        "重启脚本",
-        "script.restart",
-        success_condition="PC reset to step 0",
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "stop_script",
-        "停止脚本",
-        "script.stop",
-        success_condition="runtime halted",
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "set",
-        "设置变量",
-        "script.set_var",
-        params=(
-            ParamSpec("var", True, ("str",), "variable name"),
-            ParamSpec("value", True, ("any",), "value or template"),
-        ),
-        success_condition="variable bound in script context",
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "log",
-        "记录日志",
-        "script.log",
-        params=(ParamSpec("message", True, ("str",), "log text"),),
-        success_condition="log line emitted",
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
-        "listen_chat",
-        "监听聊天",
-        "chat.listen",
-        params=(
-            ParamSpec("channel", False, ("str",), "team | nearby | all"),
-            ParamSpec("sender", False, ("str",), "leader | any"),
-            ParamSpec("pattern", False, ("str",), "regex"),
-            ParamSpec("save", False, ("dict",), "capture groups -> vars"),
-        ),
-        success_condition="pattern matched or timeout",
-        default_timeout_sec=300.0,
-        v1_supported=True,
-        notes="ChatService not wired in P7-A",
-    )
-)
-_reg(
-    CommandSpec(
-        "send_chat",
-        "发送聊天",
-        "chat.send",
-        params=(
-            ParamSpec("channel", False, ("str",), "team"),
-            ParamSpec("text", True, ("str",), "message"),
-        ),
-        success_condition="message queued",
-        default_timeout_sec=10.0,
-        v1_supported=True,
-        notes="ChatService not wired in P7-A",
-    )
-)
-_reg(
-    CommandSpec(
+        CAT_MOVE,
+        optional=("name", "name_var"),
+    ),
+    "follow_target": _spec(
         "follow_target",
-        "跟随目标",
-        "route.follow",
-        params=(
-            ParamSpec("x", False, ("int", "float", "str"), "coord or {{var}}"),
-            ParamSpec("y", False, ("int", "float", "str"), "coord or {{var}}"),
-            ParamSpec("range", False, ("int", "float"), "stop distance"),
-            ParamSpec("timeout", False, ("int", "float"), "seconds"),
-        ),
-        success_condition="within range of target",
-        default_timeout_sec=60.0,
-        v1_supported=True,
-    )
-)
-_reg(
-    CommandSpec(
+        CAT_MOVE,
+        optional=("player", "player_var", "range"),
+    ),
+    # 4. NPC/交易
+    "npc_talk": _spec("npc_talk", CAT_NPC_TRADE, optional=("npc", "name_var", "action")),
+    "open_shop": _spec("open_shop", CAT_NPC_TRADE, optional=("npc", "name_var")),
+    "trade_buy": _spec(
+        "trade_buy",
+        CAT_NPC_TRADE,
+        optional=("mode", "items", "item", "count"),
+    ),
+    "trade_sell": _spec(
+        "trade_sell",
+        CAT_NPC_TRADE,
+        optional=("mode", "items", "item", "count"),
+    ),
+    "player_trade_open": _spec(
+        "player_trade_open",
+        CAT_NPC_TRADE,
+        optional=("target", "target_var"),
+    ),
+    "player_trade_put": _spec(
+        "player_trade_put",
+        CAT_NPC_TRADE,
+        optional=("mode", "items"),
+    ),
+    "player_trade_confirm": _spec("player_trade_confirm", CAT_NPC_TRADE),
+    "player_trade_wait_done": _spec("player_trade_wait_done", CAT_NPC_TRADE),
+    # 5. 队伍/聊天
+    "listen_chat": _spec("listen_chat", CAT_TEAM_CHAT, optional=("channel", "pattern")),
+    "send_chat": _spec("send_chat", CAT_TEAM_CHAT, required=("text",), optional=("channel",)),
+    "wait_teammate": _spec(
         "wait_teammate",
-        "等待队友",
-        "team.wait_nearby",
-        params=(
-            ParamSpec("role", False, ("str",), "class name e.g. 祭祀"),
-            ParamSpec("name", False, ("str",), "player name"),
-            ParamSpec("range", False, ("int", "float"), "distance"),
-            ParamSpec("timeout", False, ("int", "float"), "seconds"),
-        ),
-        success_condition="teammate within range",
-        default_timeout_sec=60.0,
-        v1_supported=True,
-        notes="TeamService not wired in P7-A",
-    )
-)
+        CAT_TEAM_CHAT,
+        optional=("role", "range"),
+    ),
+    "wait_leader": _spec("wait_leader", CAT_TEAM_CHAT, optional=("range",)),
+    "wait_trade_window": _spec("wait_trade_window", CAT_TEAM_CHAT),
+    # 6. 变量
+    "set": _spec("set", CAT_VARS, required=("var", "value")),
+    "increment": _spec("increment", CAT_VARS, required=("var",), optional=("by",)),
+    "clear_var": _spec("clear_var", CAT_VARS, required=("var",)),
+    # 8. 调试/安全
+    "log": _spec("log", CAT_DEBUG, required=("message",), timeout_param=False),
+    "assert": _spec(
+        "assert",
+        CAT_DEBUG,
+        required=("when",),
+        optional=("message",),
+        timeout_param=False,
+    ),
+    "checkpoint": _spec(
+        "checkpoint",
+        CAT_DEBUG,
+        required=("name",),
+        optional=("message",),
+        timeout_param=False,
+    ),
+}
 
 
-def normalize_command_name(name: str) -> str:
-    """Map Chinese label or English name to canonical English command."""
-    raw = str(name or "").strip()
-    if not raw:
-        return ""
-    if raw in COMMANDS:
-        return raw
-    return CN_TO_EN.get(raw, raw)
+def is_known_command(name: str) -> bool:
+    return name in COMMAND_REGISTRY
 
 
-def build_intent(command: str, params: dict[str, Any], *, source: str) -> dict[str, Any]:
-    """Build Intent payload for dry-run logging (no side effects)."""
-    spec = COMMANDS.get(command)
-    if not spec:
-        return {"kind": "script.unknown", "params": {"command": command, **params}, "source": source}
-    if command in CONTROL_COMMANDS:
-        return {
-            "kind": spec.intent_kind,
-            "params": {"control": command, **params},
-            "source": source,
-        }
-    out_params = dict(params)
-    if spec.default_timeout_sec is not None and "timeout" not in out_params:
-        out_params.setdefault("_default_timeout_sec", spec.default_timeout_sec)
-    return {"kind": spec.intent_kind, "params": out_params, "source": source}
+def get_command(name: str) -> CommandSpec | None:
+    return COMMAND_REGISTRY.get(name)
+
+
+def commands_by_category() -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {k: [] for k in CATEGORY_LABELS}
+    for name, spec in sorted(COMMAND_REGISTRY.items()):
+        out.setdefault(spec.category, []).append(name)
+    return out
+
+
+def validate_command_params(name: str, params: dict[str, Any]) -> list[str]:
+    if name in FORBIDDEN_COMMANDS:
+        return [f"forbidden command '{name}'"]
+    spec = get_command(name)
+    if spec is None:
+        return [f"unknown command '{name}'"]
+    errors: list[str] = []
+    for req in spec.required_params:
+        if req not in params:
+            errors.append(f"missing required param '{req}'")
+    if spec.timeout_param and "timeout" in params:
+        t = params["timeout"]
+        if not isinstance(t, (int, float)) or isinstance(t, bool):
+            errors.append("timeout must be a number")
+        elif float(t) < 0:
+            errors.append("timeout must be >= 0")
+    return errors

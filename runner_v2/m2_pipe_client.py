@@ -51,13 +51,15 @@ CMD_NPC_REPLY = 22
 CMD_SET_ATTACK_MODE = 23
 CMD_SET_ATTACK_OFFSET = 24
 CMD_SET_RATE_LIMIT = 25
-CMD_ATTACK_DIRECT_NOW = 26  # 直接调用 DIRECT thiscall 攻击函数（不经过 SetTimer）
+CMD_ATTACK_DIRECT_NOW = 26
+CMD_BUILD_INFO = 27
 
 STATUS_OK = 0
 STATUS_ERROR = 1
 STATUS_RATE_LIMITED = 2
 STATUS_NOT_READY = 3
 STATUS_NO_QUIZ = 4
+STATUS_BUSY = 5
 
 REQ_SIZE = 24
 RSP_SIZE = 16
@@ -67,6 +69,7 @@ MAX_PIPE_MONSTER_COUNT = 256
 MAX_MONSTERS = 256
 GROUND_ITEM_SIZE = 24
 MAX_GROUND_ITEMS = 128
+BUILD_INFO_SIZE = struct.calcsize("<III16s16s32s64s")
 
 
 @dataclass
@@ -77,6 +80,7 @@ class PipeResponse:
     ok: bool = False
     rate_limited: bool = False
     not_ready: bool = False
+    busy: bool = False
 
 
 @dataclass
@@ -126,6 +130,16 @@ class QuizCaptureData:
 class FingerprintData:
     fp_a4: str = ""
     fp_504: str = ""
+    ok: bool = False
+
+
+@dataclass
+class BuildInfoData:
+    build_date: str = ""
+    build_time: str = ""
+    build_file: str = ""
+    route: str = ""
+    call_count: int = 0
     ok: bool = False
 
 
@@ -232,6 +246,7 @@ class M2PipeClient:
             ok=(status == STATUS_OK),
             rate_limited=(status == STATUS_RATE_LIMITED),
             not_ready=(status == STATUS_NOT_READY),
+            busy=(status == STATUS_BUSY),
         )
 
     def _open_pipe(self) -> int | None:
@@ -394,29 +409,52 @@ class M2PipeClient:
         return self._transact(req)
 
     def attack(self, target_id: int, skill_id: int = 0, flag: int = 0) -> PipeResponse | None:
+        """M2_CMD_ATTACK: TimerProc wrapper path when attack_path=timer_wrapper_0522."""
         req = self._build_req(CMD_ATTACK, target_id, skill_id, flag)
         return self._transact(req)
 
     def attack_direct_now(self, target_id: int, skill_id: int = 0, flag: int = 0) -> PipeResponse | None:
-        """直接调用 DIRECT thiscall 攻击函数（管道线程中立即执行，不经过 SetTimer）"""
+        """M2_CMD_ATTACK_DIRECT_NOW: pipe-thread direct sub_6538B0 (attack_path=direct_now)."""
         req = self._build_req(CMD_ATTACK_DIRECT_NOW, target_id, skill_id, flag)
         return self._transact(req)
+
+    def set_attack_mode(self, mode: int) -> PipeResponse | None:
+        """Set DLL attack mode: 0=wrapper(0x292F50), 1=direct(0x6538B0)."""
+        req = self._build_req(CMD_SET_ATTACK_MODE, int(mode))
+        return self._transact(req)
+
+    def set_attack_offset(self, offset: int) -> PipeResponse | None:
+        """Set DLL attack wrapper/direct RVA offset."""
+        req = self._build_req(CMD_SET_ATTACK_OFFSET, int(offset))
+        return self._transact(req)
+
+    def _transact_busy_retry(
+        self,
+        req: bytes,
+        *,
+        timeout_ms: int = 5000,
+        max_attempts: int = 8,
+        sleep_sec: float = 0.05,
+    ) -> PipeResponse | None:
+        """Retry when DLL returns M2_STATUS_BUSY (main-thread queue still busy)."""
+        deadline = time.time() + max(0.15, sleep_sec * max(1, max_attempts - 1))
+        rsp: PipeResponse | None = None
+        for attempt in range(max_attempts):
+            rsp = self._transact(req, timeout_ms)
+            if rsp is None:
+                break
+            if not rsp.busy and int(rsp.status) != STATUS_BUSY:
+                break
+            if attempt + 1 >= max_attempts or time.time() >= deadline:
+                break
+            time.sleep(sleep_sec)
+        return rsp
 
     def shutdown(self) -> PipeResponse | None:
         req = self._build_req(CMD_SHUTDOWN)
         rsp = self._transact(req)
         self._drop_pipe()
         return rsp
-
-    def set_attack_mode(self, mode: int) -> PipeResponse | None:
-        """设置攻击模式: 0=wrapper(00292F50), 1=direct(006538B0)"""
-        req = self._build_req(CMD_SET_ATTACK_MODE, int(mode))
-        return self._transact(req)
-
-    def set_attack_offset(self, offset: int) -> PipeResponse | None:
-        """设置攻击函数偏移地址, 0=auto-select based on current mode"""
-        req = self._build_req(CMD_SET_ATTACK_OFFSET, int(offset))
-        return self._transact(req)
 
     def set_rate_limit(self, min_interval_ms: int, max_per_minute: int) -> PipeResponse | None:
         """设置攻击频率限制: min_interval_ms(最小间隔), max_per_minute(每分钟最大次数)"""
@@ -579,7 +617,7 @@ class M2PipeClient:
         return QuizCaptureData(a2=a2, a3=a3, op=op, ok=(status == STATUS_OK))
 
     def quiz_submit(self, answer: int = 0) -> bool:
-        """主线程 Timer 填答案 + 确认；result=1 才表示 DLL 写入并提交成功"""
+        """主线程 Timer 填答案 + 确认；rsp.result=1 成功，其它为 DLL 错误码(2~5)"""
         req = self._build_req(CMD_QUIZ_FILL_AND_SUBMIT, int(answer))
         rsp = self._transact(req)
         if rsp is None or not rsp.ok:
@@ -599,11 +637,34 @@ class M2PipeClient:
         fp_504 = data[40:72].split(b'\x00')[0].decode('ascii', errors='replace')
         return FingerprintData(fp_a4=fp_a4, fp_504=fp_504, ok=(status == STATUS_OK))
 
+    def build_info(self) -> BuildInfoData:
+        """Read compile identity from the loaded DLL. Old DLLs return ok=False."""
+        req = self._build_req(CMD_BUILD_INFO)
+        data = self._transact_read(req, BUILD_INFO_SIZE, timeout_ms=1500)
+        if not data or len(data) < BUILD_INFO_SIZE:
+            return BuildInfoData(ok=False)
+        magic, status, call_count = struct.unpack_from("<III", data, 0)
+        if magic != PIPE_MAGIC:
+            return BuildInfoData(ok=False)
+
+        def _s(start: int, size: int) -> str:
+            return data[start:start + size].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+
+        return BuildInfoData(
+            build_date=_s(12, 16),
+            build_time=_s(28, 16),
+            build_file=_s(44, 32),
+            route=_s(76, 64),
+            call_count=int(call_count),
+            ok=(status == STATUS_OK),
+        )
+
     def move_to(self, x: float, y: float, z: float = 0) -> bool:
         """DLL调用游戏移动函数走到坐标"""
-        px = int(x * 1000)
-        py = int(y * 1000)
-        pz = int(z * 1000)
+        # Wire DWORD bit pattern; DLL casts (int)pN before /1000 (world coords may be negative).
+        px = int(round(float(x) * 1000.0)) & 0xFFFFFFFF
+        py = int(round(float(y) * 1000.0)) & 0xFFFFFFFF
+        pz = int(round(float(z) * 1000.0)) & 0xFFFFFFFF
         req = self._build_req(CMD_MOVE_TO, px, py, pz)
         rsp = self._transact(req)
         return rsp is not None and rsp.ok

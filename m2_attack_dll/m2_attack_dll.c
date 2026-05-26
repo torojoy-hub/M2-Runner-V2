@@ -3,14 +3,10 @@
  *
  * M2 Runner V2 - DLL 内部通道 (攻击 + 内存读取)
  *
- * 攻击调用: SetTimer 方式 (V3 重写)
- *   管道线程收到 ATTACK → 写共享内存 → SetTimer 确保 TimerProc
- *   在游戏主线程中执行 → TimerProc 检测 pending 并执行攻击 → 写回结果
- *
- *   优势: 不拦截任何消息，不修改消息流，游戏不会卡死
- *   原理: SetTimer(hwnd, id, interval, TimerProc) 注册后，
- *         每次游戏主线程 GetMessage/PeekMessage 时自然分发 WM_TIMER，
- *         TimerProc 在主线程上下文中执行，可以安全调用游戏函数
+ * 攻击双路径 (C-006A A/B):
+ *   M2_CMD_ATTACK            -> TimerProc 主线程 wrapper 0x292F50 (0522)
+ *   M2_CMD_ATTACK_DIRECT_NOW -> 管道线程 inline sub_6538B0
+ * 拾取/药水/交易/NPC: SetTimer → TimerProc 主线程队列。
  *
  * 内存读取: 管道线程直接指针操作（零系统调用，无副作用）
  *
@@ -28,6 +24,10 @@
 #include <sddl.h>
 
 #pragma comment(lib, "advapi32.lib")
+
+#define M2_DLL_BUILD_DATE __DATE__
+#define M2_DLL_BUILD_TIME __TIME__
+#define M2_DLL_ROUTE "attack=dual_path;direct=pipe_thread;timer=M2_CMD_ATTACK+wrapper"
 
 /* sizeof() is not valid in #if — array size trick for MSVC C */
 typedef char m2_shared_mem_size_ok[(M2_SHARED_MEM_SIZE >= sizeof(M2SharedMem)) ? 1 : -1];
@@ -72,16 +72,10 @@ static volatile BOOL  g_running       = FALSE;
 static HANDLE         g_pipe_thread   = NULL;
 static HMODULE        g_game_base     = NULL;
 static DWORD          g_game_size     = 0;
-static M2AttackFunc   g_attack_func   = NULL;
-static M2AttackFunc2  g_attack_func2  = NULL;  /* thiscall direct */
-static DWORD          g_attack_offset = ATTACK_WRAPPER_OFFSET;
-static int            g_attack_mode   = M2_ATTACK_MODE_WRAPPER;  /* 0=wrapper, 1=direct */
 static DWORD          g_pid           = 0;
 static DWORD          g_call_count    = 0;
 
-/* 前向声明 - 导出函数定义在文件末尾，但 handle_client() 中需要调用 */
-__declspec(dllexport) BOOL  M2_SetAttackOffset(DWORD offset);
-__declspec(dllexport) void  M2_SetAttackMode(int mode);
+/* 前向声明 - 导出函数定义在文件末尾 */
 __declspec(dllexport) void  M2_SetRateLimit(DWORD min_interval_ms, DWORD max_per_minute);
 
 /* Timer (替代 WH_GETMESSAGE hook) */
@@ -89,7 +83,7 @@ static HWND           g_game_hwnd     = NULL;
 static DWORD          g_main_thread_id = 0;
 static UINT_PTR       g_timer_id      = 0;
 
-/* Shared memory for attack dispatch */
+/* Shared memory for TimerProc command queue (not used by M2_CMD_ATTACK) */
 static HANDLE         g_shared_mem    = NULL;
 static M2SharedMem*   g_shared        = NULL;
 
@@ -101,6 +95,12 @@ static DWORD          g_max_per_minute   = 30;
 static DWORD          g_last_attack_tick = 0;
 static DWORD          g_minute_start     = 0;
 static DWORD          g_minute_count     = 0;
+
+/* 0522 timer-wrapper attack (M2_CMD_ATTACK only) */
+typedef int (__stdcall *M2AttackWrapperFunc)(DWORD target_id, DWORD skill_id, DWORD flag);
+static M2AttackWrapperFunc g_attack_wrapper = NULL;
+static int                  g_attack_mode     = 0; /* 0=wrapper */
+static DWORD                g_attack_offset   = ATTACK_WRAPPER_OFFSET;
 
 /* Quiz hook state — QUIZ_HOOK_ADDR from offsets_from_python.h */
 static BOOL           g_quiz_hook_installed = FALSE;
@@ -149,14 +149,30 @@ static BOOL find_game_module(void) {
 }
 
 
-static BOOL resolve_attack_func(void) {
-    if (!g_game_base && !find_game_module()) return FALSE;
-    if (g_attack_mode == M2_ATTACK_MODE_DIRECT) {
-        g_attack_func2 = (M2AttackFunc2)((BYTE*)g_game_base + ATTACK_DIRECT_OFFSET);
-        return (g_attack_func2 != NULL);
-    } else {
-        g_attack_func = (M2AttackFunc)((BYTE*)g_game_base + ATTACK_WRAPPER_OFFSET);
-        return (g_attack_func != NULL);
+static BOOL ensure_game_module(void) {
+    return g_game_base != NULL || find_game_module();
+}
+
+static BOOL resolve_attack_wrapper(void) {
+    if (!ensure_game_module()) return FALSE;
+    if (!g_attack_offset) g_attack_offset = ATTACK_WRAPPER_OFFSET;
+    g_attack_wrapper = (M2AttackWrapperFunc)((BYTE*)g_game_base + g_attack_offset);
+    return g_attack_wrapper != NULL;
+}
+
+/* ================================================================
+ *  Diagnostic Log (forward decl — used by timer wrapper above)
+ * ================================================================ */
+static void diag_log(const char* fmt, ...);
+
+static int timer_do_attack_wrapper(DWORD target_id, DWORD skill_id, DWORD flag) {
+    if (!resolve_attack_wrapper()) return 0;
+    __try {
+        return g_attack_wrapper(target_id, skill_id, flag);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        diag_log("TIMER_MAIN_THREAD: ATTACK_WRAPPER exception target=%lu",
+                 (unsigned long)target_id);
+        return 0;
     }
 }
 
@@ -222,8 +238,9 @@ static void diag_init(void) {
     if (g_log_file) {
         fprintf(g_log_file, "[DIAG] M2 Attack DLL V3 (SetTimer) Diagnostic Log\n");
         fprintf(g_log_file, "[DIAG] log_path=%s\n", path);
-        fprintf(g_log_file, "[DIAG] PID=%lu base=0x%08X attack_offset=0x%08X\n",
-                (unsigned long)g_pid, (unsigned)(DWORD_PTR)g_game_base, g_attack_offset);
+        fprintf(g_log_file, "[DIAG] PID=%lu base=0x%08X attack_rva=0x%08X\n",
+                (unsigned long)g_pid, (unsigned)(DWORD_PTR)g_game_base,
+                (unsigned)ATTACK_DIRECT_OFFSET);
         fflush(g_log_file);
     }
 }
@@ -495,16 +512,265 @@ static int call_quiz_fill_and_submit(DWORD answer_val) {
 }
 
 /* ================================================================
- *  SetTimer - TimerProc (替代 WH_GETMESSAGE hook)
- *
- *  原理:
- *    SetTimer(hwnd, id, interval, TimerProc) 注册定时器后，
- *    Windows 在消息循环中自动插入 WM_TIMER 消息。
- *    TimerProc 作为回调在主线程中被调用，与普通窗口过程一样。
- *    不会拦截/修改任何其他消息，不会导致卡死。
- *
- *    当没有 pending 攻击请求时，TimerProc 只是检查一下就返回，
- *    开销极小（每 50ms 一次 InterlockedCompareExchange）。
+ *  Main-thread command queue (shared mem + TimerProc)
+ *  PIPE_THREAD: submit only. TIMER_MAIN_THREAD: execute one cmd/tick.
+ * ================================================================ */
+
+#define M2_MAIN_CMD_DEFAULT_TIMEOUT_MS  3500
+
+/* 定义在文件后部，供 TimerProc 队列调用 */
+static int call_use_item_action(DWORD item_id);
+static int call_trade_sell(DWORD slot_index, DWORD count);
+static int call_trade_buy(DWORD item_no, DWORD count);
+static void call_npc_reply(DWORD reply_index);
+static int call_quiz_fill_and_submit(DWORD answer_val);
+static void call_move_to(float x, float y, float z);
+
+static int pipe_submit_main_cmd(DWORD cmd, DWORD p1, DWORD p2, DWORD p3,
+                                DWORD timeout_ms, int* result_out);
+
+static BOOL main_cmd_needs_timer(DWORD cmd) {
+    switch (cmd) {
+    case M2_CMD_GROUND_PICKUP:
+    case M2_CMD_USE_ITEM_SELF:
+    case M2_CMD_USE_ITEM_ACTION:
+    case M2_CMD_TRADE_SELL:
+    case M2_CMD_TRADE_BUY:
+    case M2_CMD_NPC_REPLY:
+    case M2_CMD_QUIZ_SUBMIT:
+    case M2_CMD_QUIZ_FILL_AND_SUBMIT:
+    case M2_CMD_MOVE_TO:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static void main_cmd_ack_idle_if_stale(void) {
+    LONG cur = InterlockedCompareExchange(&g_shared->pending, 0, 0);
+    if (cur == M2_PENDING_DONE || cur == M2_PENDING_ERROR) {
+        InterlockedExchange(&g_shared->pending, M2_PENDING_IDLE);
+    }
+}
+
+/* M2_CMD_ATTACK / M2_CMD_ATTACK_DIRECT_NOW: pipe-thread inline thiscall sub_6538B0 (never TimerProc). */
+static int pipe_thread_attack_sub_6538B0(DWORD target_id, DWORD skill_id, DWORD flag) {
+    if (!g_game_base && !find_game_module()) return 0;
+    DWORD stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
+    if (!stage) return 0;
+    DWORD action = m2_read_ptr((BYTE*)(stage + OFFSET_STAGE_ACTION_SYSTEM));
+    if (!action) return 0;
+    DWORD func_addr = (DWORD)((BYTE*)g_game_base + ATTACK_DIRECT_OFFSET);
+    int ret = 0;
+    __try {
+        __asm {
+            mov ecx, action
+            push flag
+            push skill_id
+            push target_id
+            mov eax, func_addr
+            call eax
+            mov ret, eax
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ret = 0;
+    }
+    return ret;
+}
+
+static int timer_do_pickup(DWORD ground_id) {
+    int ret = 0;
+    /* Never call Python-injected pickup shellcode on the game main thread (freeze risk). */
+    __try {
+        DWORD itemSys = 0;
+        DWORD stage = 0;
+        if (g_game_base) {
+            stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
+            if (stage) itemSys = m2_read_ptr((BYTE*)(stage + OFFSET_ITEM_SYSTEM));
+        }
+        if (itemSys && g_game_base) {
+            DWORD func_addr = (DWORD)((BYTE*)g_game_base + ITEM_PICKUP_FUNC);
+            __asm {
+                mov ecx, itemSys
+                push ground_id
+                call func_addr
+                mov ret, eax
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        diag_log("TIMER_MAIN_THREAD: PICKUP asm exception gid=%08X",
+                 (unsigned long)ground_id);
+        return 0;
+    }
+    return ret;
+}
+
+static int timer_do_use_item_instance(DWORD instance_id) {
+    int ret = 0;
+    __try {
+        if (g_game_base) {
+            DWORD stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
+            DWORD itemSys = 0;
+            if (stage) itemSys = m2_read_ptr((BYTE*)(stage + 0x48));
+            if (itemSys) {
+                DWORD func_addr = (DWORD)((BYTE*)g_game_base + 0x00620920);
+                __asm {
+                    mov ecx, itemSys
+                    push instance_id
+                    call func_addr
+                    mov ret, eax
+                }
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return ret;
+}
+
+static void timer_execute_busy_request(void) {
+    DWORD cmd = (DWORD)g_shared->command_type;
+    DWORD p1 = g_shared->target_id;
+    DWORD p2 = g_shared->skill_id;
+    DWORD p3 = g_shared->flag;
+    int ret = 0;
+    DWORD err = M2_ERR_NONE;
+
+    diag_log("TIMER_MAIN_THREAD: exec cmd=%lu p1=%lu p2=%lu p3=%lu tid=%lu",
+             (unsigned long)cmd, (unsigned long)p1, (unsigned long)p2, (unsigned long)p3,
+             (unsigned long)GetCurrentThreadId());
+
+    __try {
+        switch (cmd) {
+        case M2_CMD_ATTACK:
+            ret = timer_do_attack_wrapper(p1, p2, p3);
+            diag_log("TIMER_MAIN_THREAD: ATTACK_WRAPPER target=%lu ret=%d mode=%d off=0x%08lX",
+                     (unsigned long)p1, ret, g_attack_mode, (unsigned long)g_attack_offset);
+            break;
+        case M2_CMD_GROUND_PICKUP:
+            ret = timer_do_pickup(g_shared->pickup_ground_id ? g_shared->pickup_ground_id : p1);
+            break;
+        case M2_CMD_USE_ITEM_SELF:
+            ret = timer_do_use_item_instance(
+                g_shared->use_item_instance_id ? g_shared->use_item_instance_id : p1);
+            break;
+        case M2_CMD_USE_ITEM_ACTION:
+            ret = call_use_item_action(p1);
+            break;
+        case M2_CMD_TRADE_SELL:
+            ret = call_trade_sell(p1, p2);
+            break;
+        case M2_CMD_TRADE_BUY:
+            ret = call_trade_buy(p1, p2);
+            break;
+        case M2_CMD_NPC_REPLY:
+            call_npc_reply(p1);
+            ret = 1;
+            break;
+        case M2_CMD_QUIZ_SUBMIT:
+        case M2_CMD_QUIZ_FILL_AND_SUBMIT:
+            /* P0: quiz confirm via DLL disabled — keyboard-only in Runner */
+            ret = 0;
+            diag_log("TIMER_MAIN_THREAD: quiz submit disabled cmd=%lu",
+                     (unsigned long)cmd);
+            break;
+        case M2_CMD_MOVE_TO: {
+            float mx = (float)(int)p1 / 1000.0f;
+            float my = (float)(int)p2 / 1000.0f;
+            float mz = (float)(int)p3 / 1000.0f;
+            call_move_to(mx, my, mz);
+            ret = 1;
+            break;
+        }
+        default:
+            err = 0x0BADC0DE;
+            ret = 0;
+            diag_log("TIMER_MAIN_THREAD: unknown cmd=%lu", (unsigned long)cmd);
+            break;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        err = GetExceptionCode();
+        ret = 0;
+        diag_log("TIMER_MAIN_THREAD: exception cmd=%lu code=0x%08lX",
+                 (unsigned long)cmd, (unsigned long)err);
+    }
+
+    g_shared->result = ret;
+    g_shared->error_code = err;
+    InterlockedExchange(
+        &g_shared->pending,
+        (err && err != M2_ERR_BUSY) ? M2_PENDING_ERROR : M2_PENDING_DONE);
+    InterlockedIncrement(&g_shared->call_count);
+    InterlockedIncrement(&g_call_count);
+    diag_log("TIMER_MAIN_THREAD: done cmd=%lu ret=%d err=%lu pending=%ld",
+             (unsigned long)cmd, ret, (unsigned long)err,
+             (long)InterlockedCompareExchange(&g_shared->pending, 0, 0));
+}
+
+static int pipe_submit_main_cmd(DWORD cmd, DWORD p1, DWORD p2, DWORD p3,
+                                DWORD timeout_ms, int* result_out) {
+    if (!g_shared || !g_timer_id) {
+        diag_log("PIPE_THREAD: submit cmd=%lu NOT_READY", (unsigned long)cmd);
+        return M2_STATUS_NOT_READY;
+    }
+    LONG cur = InterlockedCompareExchange(&g_shared->pending, 0, 0);
+    if (cur == M2_PENDING_BUSY) {
+        diag_log("PIPE_THREAD: BUSY reject cmd=%lu", (unsigned long)cmd);
+        return M2_STATUS_BUSY;
+    }
+    if (cur != M2_PENDING_IDLE) {
+        main_cmd_ack_idle_if_stale();
+        cur = InterlockedCompareExchange(&g_shared->pending, 0, 0);
+        if (cur == M2_PENDING_BUSY) {
+            diag_log("PIPE_THREAD: BUSY after ack cmd=%lu", (unsigned long)cmd);
+            return M2_STATUS_BUSY;
+        }
+    }
+
+    g_shared->command_type = (LONG)cmd;
+    g_shared->target_id = p1;
+    g_shared->skill_id = p2;
+    g_shared->flag = p3;
+    g_shared->result = 0;
+    g_shared->error_code = M2_ERR_NONE;
+    MemoryBarrier();
+    InterlockedExchange(&g_shared->pending, M2_PENDING_BUSY);
+
+    diag_log("PIPE_THREAD: submit cmd=%lu p1=%lu p2=%lu p3=%lu timeout=%lums",
+             (unsigned long)cmd, (unsigned long)p1, (unsigned long)p2, (unsigned long)p3,
+             (unsigned long)timeout_ms);
+
+    DWORD start = GetTickCount();
+    for (;;) {
+        LONG state = InterlockedCompareExchange(&g_shared->pending, 0, 0);
+        if (state == M2_PENDING_DONE) {
+            if (result_out) *result_out = g_shared->result;
+            InterlockedExchange(&g_shared->pending, M2_PENDING_IDLE);
+            diag_log("PIPE_THREAD: completed cmd=%lu result=%d",
+                     (unsigned long)cmd, g_shared->result);
+            return M2_STATUS_OK;
+        }
+        if (state == M2_PENDING_ERROR) {
+            if (result_out) *result_out = g_shared->result;
+            InterlockedExchange(&g_shared->pending, M2_PENDING_IDLE);
+            diag_log("PIPE_THREAD: error cmd=%lu err_code=%lu result=%d",
+                     (unsigned long)cmd, (unsigned long)g_shared->error_code, g_shared->result);
+            return M2_STATUS_ERROR;
+        }
+        if (GetTickCount() - start > timeout_ms) {
+            g_shared->error_code = M2_ERR_TIMEOUT;
+            /* Timeout: restore pending so later cmds are not stuck BUSY */
+            InterlockedExchange(&g_shared->pending, M2_PENDING_IDLE);
+            diag_log("PIPE_THREAD: TIMEOUT cmd=%lu after %lums",
+                     (unsigned long)cmd, (unsigned long)timeout_ms);
+            return M2_STATUS_ERROR;
+        }
+        Sleep(1);
+    }
+}
+
+/* ================================================================
+ *  SetTimer - TimerProc (主线程唯一执行入口)
  * ================================================================ */
 
 static void CALLBACK attack_timer_proc(HWND hwnd, UINT uMsg, UINT_PTR idEvent, DWORD dwTime) {
@@ -515,203 +781,10 @@ static void CALLBACK attack_timer_proc(HWND hwnd, UINT uMsg, UINT_PTR idEvent, D
 
     if (!g_shared) return;
 
-    /* 答题提交必须在主线程（与攻击/拾取相同 TimerProc） */
-    {
-        LONG qpending = InterlockedCompareExchange(
-            &g_shared->pending, M2_PENDING_IDLE, M2_PENDING_QUIZ_REQUEST);
-        if (qpending == M2_PENDING_QUIZ_REQUEST) {
-            DWORD ans = g_shared->quiz_answer;
-            diag_log("TIMER_QUIZ_START answer=%lu", (unsigned long)ans);
-            int qret = call_quiz_fill_and_submit(ans);
-            g_shared->result = qret;
-            InterlockedExchange(
-                &g_shared->pending,
-                (qret == 1) ? M2_PENDING_QUIZ_DONE : M2_PENDING_ERROR);
-            diag_log("TIMER_QUIZ_DONE ret=%d", qret);
-            return;
-        }
-    }
-
-    if (!g_attack_func && !g_attack_func2) return;
-
-    /* 原子检查是否有 pending 攻击请求 */
-    LONG pending = InterlockedCompareExchange(&g_shared->pending, M2_PENDING_IDLE, M2_PENDING_REQUEST);
-    if (pending == M2_PENDING_REQUEST) {
-        goto do_attack;
-    } else {
-        /* 检查拾取请求 */
-        pending = InterlockedCompareExchange(&g_shared->pending, M2_PENDING_IDLE, M2_PENDING_PICKUP_REQUEST);
-        if (pending != M2_PENDING_PICKUP_REQUEST) goto check_use_item_request;
-
-        DWORD gid = g_shared->pickup_ground_id;
-        diag_log("TIMER_PICKUP_START gid=%08X shellcode=%p",
-                 (unsigned long)gid, (void*)(ULONG_PTR)g_shared->pickup_shellcode);
-        int ret = 0;
-        if (g_shared->pickup_shellcode) {
-            /* libmem 方案：调用由 Python 写入的 shellcode */
-            __try {
-                typedef int (__stdcall *PickupFunc)(DWORD gid);
-                PickupFunc func = (PickupFunc)(ULONG_PTR)g_shared->pickup_shellcode;
-                ret = func(gid);
-                diag_log("TIMER_PICKUP_SHELLCODE gid=%08X ret=%d", (unsigned long)gid, ret);
-            } __except(EXCEPTION_EXECUTE_HANDLER) {
-                diag_log("TIMER_PICKUP_SHELLCODE_EXCEPTION gid=%08X code=%08X",
-                         (unsigned long)gid, (unsigned long)GetExceptionCode());
-            }
-        } else {
-            /* 旧方案：自行读取 stage/itemSys 并调用 */
-            __try {
-                DWORD itemSys = 0;
-                DWORD stage = 0;
-                if (g_game_base) {
-                    stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
-                    if (stage) itemSys = m2_read_ptr((BYTE*)(stage + OFFSET_ITEM_SYSTEM));
-                }
-                if (itemSys && g_game_base) {
-                    DWORD func_addr = (DWORD)((BYTE*)g_game_base + ITEM_PICKUP_FUNC);
-                    __asm {
-                        mov ecx, itemSys
-                        push gid
-                        call func_addr
-                        mov ret, eax
-                    }
-                    diag_log("TIMER_PICKUP_ASM gid=%08X ret=%d", (unsigned long)gid, ret);
-                }
-            } __except(EXCEPTION_EXECUTE_HANDLER) {
-                diag_log("TIMER_PICKUP_ASM_EXCEPTION gid=%08X code=%08X",
-                         (unsigned long)gid, (unsigned long)GetExceptionCode());
-            }
-        }
-        g_shared->result = ret;
-        InterlockedExchange(&g_shared->pending, M2_PENDING_PICKUP_DONE);
+    if (InterlockedCompareExchange(&g_shared->pending, 0, 0) != M2_PENDING_BUSY)
         return;
-    }
 
-    /* 检查使用物品请求 */
-check_use_item_request:
-    pending = InterlockedCompareExchange(&g_shared->pending, M2_PENDING_IDLE, M2_PENDING_USE_ITEM_REQUEST);
-    if (pending == M2_PENDING_USE_ITEM_REQUEST) {
-        DWORD iid = g_shared->use_item_instance_id;
-        diag_log("TIMER_USE_ITEM_START instance_id=0x%08X", (unsigned long)iid);
-        int ret = 0;
-        __try {
-            if (g_game_base) {
-                /* thiscall: ecx=itemSys, push instance_id, call 0x00620920 */
-                DWORD stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
-                DWORD itemSys = 0;
-                if (stage) itemSys = m2_read_ptr((BYTE*)(stage + 0x48));
-                if (itemSys) {
-                    DWORD func_addr = (DWORD)((BYTE*)g_game_base + 0x00620920);
-                    __asm {
-                        mov ecx, itemSys
-                        push iid
-                        call func_addr
-                        mov ret, eax
-                    }
-                    diag_log("TIMER_USE_ITEM instance_id=0x%08X ret=%d", (unsigned long)iid, ret);
-                }
-            }
-        } __except(EXCEPTION_EXECUTE_HANDLER) {
-            diag_log("TIMER_USE_ITEM_EXCEPTION instance_id=0x%08X code=0x%08X",
-                     (unsigned long)iid, (unsigned long)GetExceptionCode());
-            ret = 0;
-        }
-        g_shared->result = ret;
-        InterlockedExchange(&g_shared->pending, M2_PENDING_USE_ITEM_DONE);
-        return;
-    }
-
-    /* 没有任何 pending 请求 */
-    return;
-
-do_attack:
-    /* 有攻击请求 → 执行攻击（主线程 TimerProc） */
-    DWORD tid = g_shared->target_id;
-    DWORD sid = g_shared->skill_id;
-    DWORD flg = g_shared->flag;
-    DWORD tick_before = GetTickCount();
-    DWORD main_tid = GetCurrentThreadId();
-
-    diag_log("TIMER_ATTACK_START target=%lu skill=%lu flag=%lu timer_tid=%lu call#=%lu mode=%s",
-             (unsigned long)tid, (unsigned long)sid, (unsigned long)flg,
-             (unsigned long)main_tid, (unsigned long)g_call_count + 1,
-             g_attack_mode == M2_ATTACK_MODE_DIRECT ? "DIRECT" : "WRAPPER");
-
-    /*
-     * 连点机制 (Rapid-Fire):
-     * 当 skill_id=0 && flag=0 (普攻) 时，连续调用 3 次攻击函数，
-     * 提高攻击触发成功率。
-     */
-    int rapid_fire = (sid == 0 && flg == 0) ? 3 : 1;
-    int last_ret = 0;
-    DWORD rapid_start = tick_before;
-
-    __try {
-        for (int i = 0; i < rapid_fire; i++) {
-            int ret = 0;
-            if (g_attack_mode == M2_ATTACK_MODE_DIRECT && g_attack_func2) {
-                /* thiscall direct: need action_system as this pointer (ECX) */
-                DWORD stage = 0;
-                if (g_game_base) stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
-                DWORD action_system = stage ? m2_read_ptr((BYTE*)(stage + OFFSET_STAGE_ACTION_SYSTEM)) : 0;
-                if (!action_system) {
-                    diag_log("DIRECT_ATTACK: action_system is NULL, fallback to WRAPPER");
-                    ret = g_attack_func(tid, sid, flg);
-                } else {
-                    DWORD func_addr = (DWORD)g_attack_func2;
-                    __asm {
-                        mov ecx, action_system
-                        push flg
-                        push sid
-                        push tid
-                        call func_addr
-                        mov ret, eax
-                    }
-                }
-            } else {
-                ret = g_attack_func(tid, sid, flg);
-            }
-            last_ret = ret;
-
-            if (i < rapid_fire - 1) {
-                /* 连点之间间隔 50ms，让游戏有时间处理 */
-                Sleep(50);
-            }
-        }
-        DWORD tick_after = GetTickCount();
-        DWORD elapsed = tick_after - tick_before;
-
-        g_shared->result = last_ret;
-        InterlockedExchange(&g_shared->pending, M2_PENDING_DONE);
-
-        if (rapid_fire > 1) {
-            diag_log("TIMER_ATTACK_RAPID target=%lu ret=%d elapsed=%lums calls=%d call#=%lu",
-                     (unsigned long)tid, last_ret, (unsigned long)elapsed, rapid_fire,
-                     (unsigned long)g_call_count + 1);
-        } else {
-            diag_log("TIMER_ATTACK_OK target=%lu ret=%d elapsed=%lums call#=%lu",
-                     (unsigned long)tid, last_ret, (unsigned long)elapsed,
-                     (unsigned long)g_call_count + 1);
-        }
-
-        if (elapsed > 500) {
-            diag_log("WARNING: attack took %lums (threshold 500ms)", (unsigned long)elapsed);
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        DWORD tick_after = GetTickCount();
-        DWORD elapsed = tick_after - tick_before;
-        DWORD exc_code = GetExceptionCode();
-
-        g_shared->error_code = exc_code;
-        InterlockedExchange(&g_shared->pending, M2_PENDING_ERROR);
-
-        diag_log("TIMER_ATTACK_EXCEPTION target=%lu code=0x%08X elapsed=%lums call#=%lu",
-                 (unsigned long)tid, (unsigned long)exc_code, (unsigned long)elapsed,
-                 (unsigned long)g_call_count + 1);
-    }
-
-    InterlockedIncrement(&g_shared->call_count);
-    InterlockedIncrement(&g_call_count);
+    timer_execute_busy_request();
 }
 
 /* 安装定时器 (替代 install_hook) */
@@ -824,40 +897,56 @@ static void destroy_shared_mem(void) {
  *  Memory Read Functions (direct pointer, zero syscalls)
  * ================================================================ */
 
+static BOOL read_player_world_from_obj(DWORD player_obj, float* out_x, float* out_y) {
+    float x, y;
+    if (!player_obj || !out_x || !out_y) return FALSE;
+    /* CE 2026-05-26: player world xy at +0x10D88+0x50; +0x2F08 is monster layout only */
+    x = m2_read_float((BYTE*)(player_obj + OFFSET_PLAYER_ACTOR_UNIT + OFFSET_PLAYER_UNIT_X));
+    y = m2_read_float((BYTE*)(player_obj + OFFSET_PLAYER_ACTOR_UNIT + OFFSET_PLAYER_UNIT_Y));
+    if (isfinite(x) && isfinite(y) && fabs(x) <= 100000.0f && fabs(y) <= 100000.0f
+        && (fabs(x) > 1e-6f || fabs(y) > 1e-6f)) {
+        *out_x = x;
+        *out_y = y;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static BOOL read_player_data(float* out_x, float* out_y, DWORD* out_id,
                               DWORD* out_hp, DWORD* out_mp, DWORD* out_bean, DWORD* out_mode) {
     if (!g_game_base) return FALSE;
 
     __try {
-        float px = m2_read_float((BYTE*)g_game_base + OFFSET_PLAYER_X_STATIC);
-        float py = m2_read_float((BYTE*)g_game_base + OFFSET_PLAYER_Y_STATIC);
-        if (!isfinite(px) || !isfinite(py)) return FALSE;
-        if (fabs(px) > 100000.0f || fabs(py) > 100000.0f) return FALSE;
-        *out_x = px;
-        *out_y = py;
-
+        *out_x = 0.0f;
+        *out_y = 0.0f;
         DWORD client_ptr = m2_read_ptr((BYTE*)g_game_base + OFFSET_CLIENT_STATIC);
         *out_id = client_ptr ? m2_read_u32((BYTE*)client_ptr + OFFSET_CLIENT_PLAYER_ID) : 0;
 
         DWORD stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
+        DWORD player_obj = 0;
         if (stage) {
             DWORD player_system = m2_read_ptr((BYTE*)(stage + OFFSET_STAGE_PLAYER_SYSTEM));
             if (player_system) {
-                DWORD player_obj = m2_read_ptr((BYTE*)(player_system + OFFSET_PLAYER_OBJ));
+                player_obj = m2_read_ptr((BYTE*)(player_system + OFFSET_PLAYER_OBJ));
                 if (player_obj) {
                     *out_hp   = m2_read_u32((BYTE*)(player_obj + OFFSET_PLAYER_HP));
                     *out_mp   = m2_read_u32((BYTE*)(player_obj + OFFSET_PLAYER_MP));
                     *out_bean = m2_read_u32((BYTE*)(player_obj + OFFSET_PLAYER_BEAN));
                     *out_mode = m2_read_u32((BYTE*)(player_obj + OFFSET_PLAYER_MODE));
-                    return TRUE;
+                    if (read_player_world_from_obj(player_obj, out_x, out_y))
+                        return TRUE;
                 }
             }
         }
 
-        *out_hp = 0;
-        *out_mp = 0;
-        *out_bean = 0;
-        *out_mode = 0;
+        {
+            float px = m2_read_float((BYTE*)g_game_base + OFFSET_PLAYER_X_STATIC);
+            float py = m2_read_float((BYTE*)g_game_base + OFFSET_PLAYER_Y_STATIC);
+            if (isfinite(px) && isfinite(py) && fabs(px) <= 100000.0f && fabs(py) <= 100000.0f) {
+                *out_x = px;
+                *out_y = py;
+            }
+        }
         return TRUE;
 
     } __except(EXCEPTION_EXECUTE_HANDLER) {
@@ -958,62 +1047,6 @@ static DWORD scan_monster_tree(M2MonsterData* out_items, DWORD max_items) {
         return ctx.count;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         return 0;
-    }
-}
-
-/* ================================================================
- *  Attack via Timer (shared memory + SetTimer)
- *
- *  管道线程收到 ATTACK 命令后:
- *  1. 写参数到共享内存
- *  2. 设置 pending = REQUEST
- *  3. 轮询等待 TimerProc 在主线程中执行完毕
- *
- *  不需要 PostMessage 唤醒 - SetTimer 已经在消息循环中，
- *  最多 50ms 后 TimerProc 就会被调用。
- * ================================================================ */
-
-static int attack_via_timer(DWORD target_id, DWORD skill_id, DWORD flag,
-                            DWORD timeout_ms, int* result_out) {
-    if (!g_shared || !g_game_hwnd) return M2_STATUS_NOT_READY;
-    if (!g_attack_func && !resolve_attack_func()) return M2_STATUS_NOT_READY;
-    if (!check_rate_limit()) return M2_STATUS_RATE_LIMITED;
-
-    /* 写参数到共享内存 */
-    g_shared->target_id = target_id;
-    g_shared->skill_id = skill_id;
-    g_shared->flag = flag;
-    g_shared->result = 0;
-    g_shared->error_code = 0;
-
-    /* 内存屏障 */
-    MemoryBarrier();
-
-    /* 设置 pending 标志 → TimerProc 会检测到并执行 */
-    InterlockedExchange(&g_shared->pending, M2_PENDING_REQUEST);
-
-    diag_log("ATTACK_SUBMIT target=%lu skill=%lu flag=%lu (waiting for timer)",
-             (unsigned long)target_id, (unsigned long)skill_id, (unsigned long)flag);
-
-    /* 轮询等待结果 (最多 timeout_ms) */
-    DWORD start = GetTickCount();
-    while (1) {
-        LONG state = InterlockedCompareExchange(&g_shared->pending, 0, 0);
-        if (state == M2_PENDING_DONE) {
-            *result_out = g_shared->result;
-            return M2_STATUS_OK;
-        }
-        if (state == M2_PENDING_ERROR) {
-            *result_out = 0;
-            return M2_STATUS_ERROR;
-        }
-        if (GetTickCount() - start > timeout_ms) {
-            /* 超时 - 重置 pending */
-            InterlockedExchange(&g_shared->pending, M2_PENDING_IDLE);
-            diag_log("ATTACK_TIMEOUT target=%lu after %lums", (unsigned long)target_id, (unsigned long)timeout_ms);
-            return M2_STATUS_ERROR;
-        }
-        Sleep(1); /* 1ms 轮询 */
     }
 }
 
@@ -1312,43 +1345,6 @@ static int call_use_item_action(DWORD item_id) {
     }
 }
 
-/* call_attack_direct_now - 在管道线程中直接调用 DIRECT thiscall 攻击函数
- * 不经过 SetTimer，立即执行攻击。
- *
- * sub_6538B0(action, target_id, skill_id, flag) - thiscall
- * action = [stage + 0x38] (action_system)
- *
- * 与 call_use_item_action 的区别: 使用 skill_id 而非 item_id
- */
-static int call_attack_direct_now(DWORD target_id, DWORD skill_id, DWORD flag) {
-    if (!g_game_base) return 0;
-    __try {
-        DWORD stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
-        if (!stage) { diag_log("DIRECT_ATTACK_NOW: no stage"); return 0; }
-        DWORD action = m2_read_ptr((BYTE*)(stage + OFFSET_STAGE_ACTION_SYSTEM));
-        if (!action) { diag_log("DIRECT_ATTACK_NOW: no action_system"); return 0; }
-
-        DWORD func_addr = (DWORD)((BYTE*)g_game_base + ATTACK_DIRECT_OFFSET);
-        int ret = 0;
-        __asm {
-            mov ecx, action
-            push flag
-            push skill_id
-            push target_id
-            mov eax, func_addr
-            call eax
-            mov ret, eax
-        }
-        diag_log("DIRECT_ATTACK_NOW target=%lu skill=%lu flag=%lu ret=%d",
-            (unsigned long)target_id, (unsigned long)skill_id, (unsigned long)flag, ret);
-        return 1;  /* 统一返回 1（成功），与 WRAPPER 函数的行为一致。实际 EAX 值对 Python 端无意义 */
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        DWORD exc = GetExceptionCode();
-        diag_log("DIRECT_ATTACK_NOW exception code=0x%08X", (unsigned int)exc);
-        return 0;
-    }
-}
-
 /* 0x00D96800(pathfind, filename) - thiscall
    pathfind = [stage + D0]
    filename = full path to write dump txt */
@@ -1635,6 +1631,20 @@ static void handle_client(HANDLE pipe) {
             break;
         }
 
+        case M2_CMD_BUILD_INFO: {
+            M2BuildInfoResponse rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            rsp.magic = M2_PIPE_MAGIC;
+            rsp.status = M2_STATUS_OK;
+            rsp.call_count = g_call_count;
+            strncpy(rsp.build_date, M2_DLL_BUILD_DATE, sizeof(rsp.build_date) - 1);
+            strncpy(rsp.build_time, M2_DLL_BUILD_TIME, sizeof(rsp.build_time) - 1);
+            strncpy(rsp.build_file, "m2_attack_dll.c", sizeof(rsp.build_file) - 1);
+            strncpy(rsp.route, M2_DLL_ROUTE, sizeof(rsp.route) - 1);
+            pipe_write_all(pipe, &rsp, sizeof(rsp));
+            break;
+        }
+
         case M2_CMD_SHUTDOWN: {
             M2Response rsp;
             rsp.magic = M2_PIPE_MAGIC;
@@ -1647,34 +1657,82 @@ static void handle_client(HANDLE pipe) {
         }
 
         case M2_CMD_ATTACK: {
-            /* 与 DIRECT_NOW 相同：SetTimer 路径曾不可达，统一走同步 direct */
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
-            int result = call_attack_direct_now(
-                (DWORD)req.param1, (DWORD)req.param2, (DWORD)req.param3);
-            rsp.status = M2_STATUS_OK;
+            if (!check_rate_limit()) {
+                rsp.status = M2_STATUS_RATE_LIMITED;
+                rsp.result = 0;
+                diag_log("PIPE_THREAD: rate limited ATTACK timer_wrapper target=%lu",
+                         (unsigned long)req.param1);
+                pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
+                break;
+            }
+            int result = 0;
+            int status = pipe_submit_main_cmd(
+                M2_CMD_ATTACK, (DWORD)req.param1, (DWORD)req.param2, (DWORD)req.param3,
+                2000, &result);
+            rsp.status = status;
             rsp.result = (DWORD)result;
+            if (status == M2_STATUS_OK) {
+                InterlockedIncrement(&g_call_count);
+            }
+            diag_log("PIPE_THREAD: ATTACK timer_wrapper_0522 target=%lu status=%d result=%d",
+                     (unsigned long)req.param1, status, result);
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
 
-        /* M2_CMD_ATTACK_DIRECT_NOW - 直接在管道线程中调用 DIRECT thiscall 攻击函数 */
         case M2_CMD_ATTACK_DIRECT_NOW: {
-            diag_log("M2_CMD_ATTACK_DIRECT_NOW received: target=%lu skill=%lu flag=%lu",
-                (unsigned long)req.param1, (unsigned long)req.param2, (unsigned long)req.param3);
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
-
-            int result = call_attack_direct_now(
-                (DWORD)req.param1,
-                (DWORD)req.param2,
-                (DWORD)req.param3
-            );
-
+            if (!check_rate_limit()) {
+                rsp.status = M2_STATUS_RATE_LIMITED;
+                rsp.result = 0;
+                diag_log("PIPE_THREAD: rate limited ATTACK cmd=%lu target=%lu",
+                         (unsigned long)req.cmd, (unsigned long)req.param1);
+                pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
+                break;
+            }
+            diag_log("PIPE_THREAD: ATTACK pipe_thread_direct_legacy cmd=%lu target=%lu skill=%lu flag=%lu",
+                     (unsigned long)req.cmd, (unsigned long)req.param1, (unsigned long)req.param2,
+                     (unsigned long)req.param3);
+            rsp.result = (DWORD)pipe_thread_attack_sub_6538B0(
+                (DWORD)req.param1, (DWORD)req.param2, (DWORD)req.param3);
             rsp.status = M2_STATUS_OK;
-            rsp.result = (DWORD)result;
+            InterlockedIncrement(&g_call_count);
+            pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
+            break;
+        }
+
+        case M2_CMD_SET_ATTACK_MODE: {
+            M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            rsp.magic = M2_PIPE_MAGIC;
+            rsp.call_count = g_call_count;
+            g_attack_mode = (int)req.param1;
+            g_attack_wrapper = NULL;
+            rsp.status = M2_STATUS_OK;
+            rsp.result = 1;
+            diag_log("PIPE_THREAD: SET_ATTACK_MODE mode=%d", g_attack_mode);
+            pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
+            break;
+        }
+
+        case M2_CMD_SET_ATTACK_OFFSET: {
+            M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            rsp.magic = M2_PIPE_MAGIC;
+            rsp.call_count = g_call_count;
+            g_attack_offset = req.param1 ? (DWORD)req.param1 : ATTACK_WRAPPER_OFFSET;
+            g_attack_wrapper = NULL;
+            rsp.status = M2_STATUS_OK;
+            rsp.result = resolve_attack_wrapper() ? 1 : 0;
+            diag_log("PIPE_THREAD: SET_ATTACK_OFFSET off=0x%08lX ok=%lu",
+                     (unsigned long)g_attack_offset, (unsigned long)rsp.result);
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -1742,10 +1800,18 @@ static void handle_client(HANDLE pipe) {
                 qrsp.active = active;
                 qrsp.countdown = cd;
                 qrsp.retry_count = retry;
-                qrsp.a2 = g_quiz_a2;
-                qrsp.a3 = g_quiz_a3;
-                qrsp.op = g_quiz_op;
-                qrsp.anti_ptr = g_quiz_anti ? g_quiz_anti : resolve_anti_ptr();
+                if (active && cd > 0) {
+                    qrsp.a2 = g_quiz_a2;
+                    qrsp.a3 = g_quiz_a3;
+                    qrsp.op = g_quiz_op;
+                    qrsp.anti_ptr = g_quiz_anti ? g_quiz_anti : resolve_anti_ptr();
+                } else {
+                    qrsp.a2 = 0;
+                    qrsp.a3 = 0;
+                    qrsp.op = 0;
+                    qrsp.anti_ptr = 0;
+                    g_quiz_anti = 0;
+                }
             } else {
                 qrsp.status = M2_STATUS_ERROR;
             }
@@ -1754,25 +1820,32 @@ static void handle_client(HANDLE pipe) {
         }
 
         case M2_CMD_READ_QUIZ_CAPTURE: {
+            /* Only deliver hook operands once per fire (g_quiz_new); never replay stale a2. */
             M2QuizCaptureResponse qcrsp;
             memset(&qcrsp, 0, sizeof(qcrsp));
             qcrsp.magic = M2_PIPE_MAGIC;
             qcrsp.call_count = g_call_count;
             DWORD active = 0, cd = 0, retry = 0;
             read_quiz_state(&active, &cd, &retry);
-            if (g_quiz_new) {
+            if (g_quiz_new && active && cd > 0) {
                 qcrsp.status = M2_STATUS_OK;
                 qcrsp.a2 = g_quiz_a2;
                 qcrsp.a3 = g_quiz_a3;
                 qcrsp.op = g_quiz_op;
-                g_quiz_new = FALSE;
-            } else if (g_quiz_a2 > 0 && active) {
-                qcrsp.status = M2_STATUS_OK;
-                qcrsp.a2 = g_quiz_a2;
-                qcrsp.a3 = g_quiz_a3;
-                qcrsp.op = g_quiz_op;
+                diag_log("READ_QUIZ_CAPTURE OK a2=%lu a3=%lu op=%lu cd=%lu",
+                         (unsigned long)g_quiz_a2, (unsigned long)g_quiz_a3,
+                         (unsigned long)g_quiz_op, (unsigned long)cd);
             } else {
                 qcrsp.status = M2_STATUS_NO_QUIZ;
+                diag_log("READ_QUIZ_CAPTURE NO_QUIZ new=%d active=%lu cd=%lu",
+                         (int)g_quiz_new, (unsigned long)active, (unsigned long)cd);
+            }
+            g_quiz_new = FALSE;
+            g_quiz_a2 = 0;
+            g_quiz_a3 = 0;
+            g_quiz_op = 0;
+            if (!active || cd == 0) {
+                g_quiz_anti = 0;
             }
             pipe_write_all(pipe, &qcrsp, sizeof(qcrsp));
             break;
@@ -1784,41 +1857,10 @@ static void handle_client(HANDLE pipe) {
             memset(&rsp, 0, sizeof(rsp));
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
-            if (!g_shared || !g_game_hwnd) {
-                rsp.status = M2_STATUS_NOT_READY;
-                rsp.result = 0;
-                pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-                break;
-            }
-            g_shared->quiz_answer = req.param1;
-            g_shared->result = 0;
-            g_shared->error_code = 0;
-            MemoryBarrier();
-            InterlockedExchange(&g_shared->pending, M2_PENDING_QUIZ_REQUEST);
-            diag_log("QUIZ_SUBMIT answer=%lu (waiting for timer)",
-                     (unsigned long)req.param1);
-            DWORD qstart = GetTickCount();
-            while (1) {
-                LONG state = InterlockedCompareExchange(&g_shared->pending, 0, 0);
-                if (state == M2_PENDING_QUIZ_DONE) {
-                    rsp.status = M2_STATUS_OK;
-                    rsp.result = 1;
-                    break;
-                }
-                if (state == M2_PENDING_ERROR) {
-                    rsp.status = M2_STATUS_ERROR;
-                    rsp.result = (DWORD)g_shared->result;
-                    break;
-                }
-                if (GetTickCount() - qstart > 3000) {
-                    InterlockedExchange(&g_shared->pending, M2_PENDING_IDLE);
-                    rsp.status = M2_STATUS_ERROR;
-                    rsp.result = 99;
-                    diag_log("QUIZ_SUBMIT timeout");
-                    break;
-                }
-                Sleep(1);
-            }
+            rsp.status = M2_STATUS_NOT_READY;
+            rsp.result = 0;
+            diag_log("PIPE_THREAD: quiz submit disabled cmd=%lu (use keyboard)",
+                     (unsigned long)req.cmd);
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -1835,15 +1877,17 @@ static void handle_client(HANDLE pipe) {
         }
 
         case M2_CMD_MOVE_TO: {
-            float x = (float)req.param1 / 1000.0f;
-            float y = (float)req.param2 / 1000.0f;
-            float z = (float)req.param3 / 1000.0f;
-            call_move_to(x, y, z);
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            int result = 0;
+            int st = pipe_submit_main_cmd(
+                M2_CMD_MOVE_TO,
+                (DWORD)req.param1, (DWORD)req.param2, (DWORD)req.param3,
+                M2_MAIN_CMD_DEFAULT_TIMEOUT_MS, &result);
             rsp.magic = M2_PIPE_MAGIC;
-            rsp.status = M2_STATUS_NOT_READY;
-            rsp.result = 0;
             rsp.call_count = g_call_count;
+            rsp.status = st;
+            rsp.result = (DWORD)result;
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -1859,34 +1903,22 @@ static void handle_client(HANDLE pipe) {
             break;
         }
 
-        case M2_CMD_TRADE_SELL: {
-            M2Response rsp;
-            rsp.magic = M2_PIPE_MAGIC;
-            rsp.call_count = g_call_count;
-            int ret = call_trade_sell(req.param1, req.param2);
-            rsp.status = (ret != 0) ? M2_STATUS_OK : M2_STATUS_ERROR;
-            rsp.result = (DWORD)ret;
-            pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-            break;
-        }
-
-        case M2_CMD_TRADE_BUY: {
-            M2Response rsp;
-            rsp.magic = M2_PIPE_MAGIC;
-            rsp.call_count = g_call_count;
-            int ret = call_trade_buy(req.param1, req.param2);
-            rsp.status = (ret != 0) ? M2_STATUS_OK : M2_STATUS_ERROR;
-            rsp.result = (DWORD)ret;
-            pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-            break;
-        }
-
+        case M2_CMD_TRADE_SELL:
+        case M2_CMD_TRADE_BUY:
         case M2_CMD_NPC_REPLY: {
-            call_npc_reply(req.param1);
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            int result = 0;
+            int st = pipe_submit_main_cmd(
+                req.cmd,
+                (DWORD)req.param1, (DWORD)req.param2, (DWORD)req.param3,
+                M2_MAIN_CMD_DEFAULT_TIMEOUT_MS, &result);
             rsp.magic = M2_PIPE_MAGIC;
-            rsp.status = M2_STATUS_OK;
             rsp.call_count = g_call_count;
+            rsp.status = st;
+            rsp.result = (DWORD)result;
+            if (st == M2_STATUS_OK && req.cmd == M2_CMD_NPC_REPLY)
+                rsp.result = 1;
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -1918,11 +1950,17 @@ static void handle_client(HANDLE pipe) {
 
         case M2_CMD_GROUND_PICKUP: {
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            int result = 0;
+            if (g_shared) g_shared->pickup_ground_id = (DWORD)req.param1;
+            int st = pipe_submit_main_cmd(
+                M2_CMD_GROUND_PICKUP,
+                (DWORD)req.param1, 0, 0,
+                M2_MAIN_CMD_DEFAULT_TIMEOUT_MS, &result);
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
-            call_ground_pickup(req.param1);
-            rsp.status = M2_STATUS_OK;
-            rsp.result = 1;
+            rsp.status = st;
+            rsp.result = (st == M2_STATUS_OK) ? 1 : (DWORD)result;
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -1951,44 +1989,18 @@ static void handle_client(HANDLE pipe) {
         }
 
         case M2_CMD_USE_ITEM_SELF: {
-            /* 通过 TimerProc 在主线程执行 0x00A20920(instance_id) */
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            int result = 0;
+            if (g_shared) g_shared->use_item_instance_id = (DWORD)req.param1;
+            int st = pipe_submit_main_cmd(
+                M2_CMD_USE_ITEM_SELF,
+                (DWORD)req.param1, 0, 0, 3000, &result);
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
-            if (!g_shared || !g_game_hwnd) {
-                rsp.status = M2_STATUS_NOT_READY;
-                rsp.result = 0;
-                pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-                break;
-            }
-            /* 写参数到共享内存 */
-            g_shared->use_item_instance_id = req.param1;
-            g_shared->result = 0;
-            g_shared->error_code = 0;
-            MemoryBarrier();
-            /* 设置 pending → TimerProc 会在主线程执行 */
-            InterlockedExchange(&g_shared->pending, M2_PENDING_USE_ITEM_REQUEST);
-            diag_log("USE_ITEM_SUBMIT instance_id=0x%08X (waiting for timer)", (unsigned long)req.param1);
-            /* 轮询等待结果 */
-            DWORD start = GetTickCount();
-            while (1) {
-                LONG state = InterlockedCompareExchange(&g_shared->pending, 0, 0);
-                if (state == M2_PENDING_USE_ITEM_DONE) {
-                    rsp.status = M2_STATUS_OK;
-                    rsp.result = g_shared->result;
-                    pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-                    break;
-                }
-                if (GetTickCount() - start > 3000) {
-                    InterlockedExchange(&g_shared->pending, M2_PENDING_IDLE);
-                    rsp.status = M2_STATUS_ERROR;
-                    rsp.result = 0;
-                    pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-                    diag_log("USE_ITEM_TIMEOUT instance_id=0x%08X", (unsigned long)req.param1);
-                    break;
-                }
-                Sleep(1);
-            }
+            rsp.status = st;
+            rsp.result = (DWORD)result;
+            pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
 
@@ -1996,20 +2008,14 @@ static void handle_client(HANDLE pipe) {
             M2Response rsp;
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
+            g_shared->pickup_shellcode = 0;
             if (req.param1 == 0) {
-                g_shared->pickup_shellcode = 0;
                 rsp.status = M2_STATUS_OK;
                 rsp.result = 0;
-            } else if (validate_pickup_shellcode((DWORD)req.param1)) {
-                g_shared->pickup_shellcode = req.param1;
-                rsp.status = M2_STATUS_OK;
-                rsp.result = 1;
-                diag_log("PICKUP_SHELLCODE set to %p", (void*)(ULONG_PTR)req.param1);
             } else {
-                g_shared->pickup_shellcode = 0;
-                rsp.status = M2_STATUS_ERROR;
+                rsp.status = M2_STATUS_OK;
                 rsp.result = 0;
-                diag_log("PICKUP_SHELLCODE rejected invalid addr %p",
+                diag_log("PIPE_THREAD: SET_PICKUP_SHELL ignored addr=%p (use DLL internal pickup)",
                          (void*)(ULONG_PTR)req.param1);
             }
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
@@ -2018,12 +2024,17 @@ static void handle_client(HANDLE pipe) {
 
         case M2_CMD_USE_ITEM_ACTION: {
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            int result = 0;
+            int st = pipe_submit_main_cmd(
+                M2_CMD_USE_ITEM_ACTION,
+                (DWORD)req.param1, 0, 0, 3000, &result);
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
-            int ret = call_use_item_action(req.param1);
-            rsp.status = (ret != 0) ? M2_STATUS_OK : M2_STATUS_ERROR;
-            rsp.result = (DWORD)ret;
-            diag_log("USE_ITEM_ACTION id=0x%08X ret=%d", (unsigned long)req.param1, ret);
+            rsp.status = st;
+            rsp.result = (DWORD)result;
+            diag_log("PIPE_THREAD: USE_ITEM_ACTION id=0x%08X st=%u ret=%d",
+                     (unsigned long)req.param1, (unsigned)st, result);
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -2036,37 +2047,6 @@ static void handle_client(HANDLE pipe) {
             rsp.status = M2_STATUS_OK;
             rsp.result = 1;
             diag_log("CMD_PF_DUMP scene=%lu done", (unsigned long)req.param1);
-            pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-            break;
-        }
-
-        case M2_CMD_SET_ATTACK_MODE: {
-            /* param1 = mode (0=wrapper, 1=direct) */
-            int mode = (int)req.param1;
-            if (mode != M2_ATTACK_MODE_WRAPPER && mode != M2_ATTACK_MODE_DIRECT)
-                mode = M2_ATTACK_MODE_WRAPPER;
-            M2_SetAttackMode(mode);
-            M2Response rsp;
-            rsp.magic = M2_PIPE_MAGIC;
-            rsp.call_count = g_call_count;
-            rsp.status = M2_STATUS_OK;
-            rsp.result = (DWORD)g_attack_mode;
-            diag_log("CMD_SET_ATTACK_MODE mode=%s",
-                     g_attack_mode == M2_ATTACK_MODE_DIRECT ? "DIRECT" : "WRAPPER");
-            pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
-            break;
-        }
-
-        case M2_CMD_SET_ATTACK_OFFSET: {
-            /* param1 = offset (hex), 0 = auto-select based on current mode */
-            DWORD offset = req.param1;
-            BOOL ok = M2_SetAttackOffset(offset);
-            M2Response rsp;
-            rsp.magic = M2_PIPE_MAGIC;
-            rsp.call_count = g_call_count;
-            rsp.status = ok ? M2_STATUS_OK : M2_STATUS_ERROR;
-            rsp.result = g_attack_offset;
-            diag_log("CMD_SET_ATTACK_OFFSET offset=0x%08X ok=%d", (unsigned long)g_attack_offset, ok);
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -2169,9 +2149,10 @@ __declspec(dllexport) BOOL M2_StartPipeServer(DWORD pid) {
     InitializeCriticalSection(&g_rate_cs);
     g_rate_cs_initialized = TRUE;
     find_game_module();
-    resolve_attack_func();
     create_shared_mem();
     diag_init();
+    diag_log("DLL_BUILD date=%s time=%s file=m2_attack_dll.c route=%s",
+             M2_DLL_BUILD_DATE, M2_DLL_BUILD_TIME, M2_DLL_ROUTE);
     diag_log("DLL V3 (SetTimer) starting timer install...");
     install_timer();
     diag_log("timer %s hwnd=0x%08X main_tid=%lu",
@@ -2210,6 +2191,7 @@ __declspec(dllexport) void M2_StopPipeServer(void) {
         CloseHandle(g_pipe_thread);
         g_pipe_thread = NULL;
     }
+    cleanup_quiz_hook();
     remove_timer();
     destroy_shared_mem();
     diag_close();
@@ -2220,22 +2202,6 @@ __declspec(dllexport) void M2_StopPipeServer(void) {
 }
 
 __declspec(dllexport) BOOL M2_IsRunning(void) { return g_running; }
-
-__declspec(dllexport) BOOL M2_SetAttackOffset(DWORD offset) {
-    if (offset == 0) offset = (g_attack_mode == M2_ATTACK_MODE_DIRECT) ? ATTACK_DIRECT_OFFSET : ATTACK_WRAPPER_OFFSET;
-    g_attack_offset = offset;
-    g_attack_func = NULL;
-    g_attack_func2 = NULL;
-    return resolve_attack_func();
-}
-
-__declspec(dllexport) void M2_SetAttackMode(int mode) {
-    g_attack_mode = mode;
-    g_attack_func = NULL;
-    g_attack_func2 = NULL;
-    resolve_attack_func();
-    diag_log("attack mode changed to %s", mode == M2_ATTACK_MODE_DIRECT ? "DIRECT(006538B0)" : "WRAPPER(00292F50)");
-}
 
 __declspec(dllexport) void M2_SetRateLimit(DWORD min_interval_ms, DWORD max_per_minute) {
     EnterCriticalSection(&g_rate_cs);
@@ -2253,8 +2219,8 @@ static unsigned __stdcall delayed_start_thread(void* param) {
     (void)param;
     Sleep(500);  /* 等待 DllMain 完全返回，释放 loader lock */
     M2_StartPipeServer(g_pid);
-    /* 安装答题 Hook */
-    install_quiz_hook();
+    /* Quiz hook disabled for stability; answer path stays UI/text-side. */
+    diag_log("QUIZ_HOOK disabled");
     return 0;
 }
 

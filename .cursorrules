@@ -1,13 +1,48 @@
 =========================================
-【M2 纯内存重构流水线铁律】
+M2 Runner 全局规则（2026-05-25）
 =========================================
 
-1. 联动触发机制：任何时候，只要你修改了 `memory.py`、`potion.py` 或者 `m2_attack_dll/` 目录下的任何 C++/Python 代码，禁止直接向老板汇报。
+## 规则 1：先删重复路径，再改代码
 
-2. 强制编译流：你必须自动在终端（Terminal）执行以下命令，切换到 C++ 源码目录并调用 MSBuild（或你电脑配置的编译器）进行 Release 编译，重新吐出最新版的 .dll 文件。
+如果系统中存在两条功能相同的路径（例如 wrapper/direct、attack/attack_direct_now、lock_only/pipe_fallback），必须先删掉多余的那条，只留一条，再动代码。不允许新增任何开关/fallback/danger_ack。
 
-3. 自动对齐：编译成功后，必须自动将新的 .dll 文件拷贝到 Python 能够读取的 `release_build/` 或主运行目录下，完成覆盖更新。
+违反案例：DLL 之前有 g_attack_mode=0(wrapper) 和 g_attack_mode=1(direct) 两条路径，每次改一条漏另一条。最终方案是删掉 wrapper 路径。
 
-4. 闭环自测：完成 DLL 覆盖后，自动运行 `python tools/smoke_pure_memory.py` 进行 Python 端启动自测。如果报错，不管是 C++ 语法错还是 Python 找不到 DLL 句柄，你自己原地修改，直到两边全部 100% PASS 才能停下！
+## 规则 2：改任何代码前，先验证调用约定
+
+如果改动涉及跨文件调用（Python→C DLL、或 C 内函数指针调用），必须检查：
+- offsets.py 的注释是否和 DLL 的实际用法一致
+- 函数指针的调用约定（stdcall / thiscall / cdecl）是否正确
+- thiscall 调用是否设了 ECX
+
+违反案例：timer_do_attack_wrapper 用 stdcall 调用了 thiscall 函数，没设 ECX，攻击静默失败。offsets.py 注释写着 "Do NOT use as stdcall"，但 DLL C 代码没看到这条注释。
+
+## 规则 3：改完必须写启动日志验证
+
+每次对文件加/删/改逻辑路径后，必须在启动时打印一行日志，包含真实的决策结果。不得使用固定的字符串。
+
+违反案例：启动日志一直打印 "gateway=pipe_sync"，但实际经过多次改动后走的是不同的网关。日志骗人比没日志更坏。
+
+## 规则 4：不改的文件不能出错
+
+如果你修改了文件 A，导致文件 B 报 ImportError 或 AttributeError，说明改动未完成。必须排查文件 B 中所有引用了被删的类/函数/常量的地方，全部清理干净。
+
+违反案例：删了 CMD_ATTACK_DIRECT_NOW 常量后，pipe_attack.py 第 35 行还在调 client.attack_direct_now()。
+
+## 规则 5：最终上线前模拟跑一轮
+
+支持以下验证方式：
+- 启动后日志必须显示正确的攻击链
+- 启动后不卡死
+- 停止后能再次启动
+--------------------------
+执行：修改任何 C 代码后必须：
+  1. python tools/sync_dll_offsets.py
+  2. 用 build_audit_fix.bat 编译
+  3. 检查编译无报错
+
+执行：修改任何 Python 攻击路径后必须：
+  1. 检查 import 无错误
+  2. 检查日志输出包含新的攻击链描述
 
 =========================================

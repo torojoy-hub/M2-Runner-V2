@@ -1,0 +1,23 @@
+name: 队长等待祭祀到位
+version: 1
+role: 队长
+
+watchdog:
+  no_action_sec: 30
+  action: restart_script
+
+steps:
+  - send_chat:
+      channel: team
+      text: "祭祀,跟我来[-3717,3320]"
+
+  - wait_teammate:
+      role: 祭祀
+      range: 150
+      timeout: 30
+
+  - log:
+      message: "祭祀已到位，继续下一步"
+
+  - checkpoint:
+      name: leader_continue

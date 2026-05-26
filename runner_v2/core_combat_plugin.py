@@ -4,10 +4,10 @@ Bus V2 战斗插件 — 只读快照 + FSM；攻击入队；不碰管道。
 """
 from __future__ import annotations
 
-import ctypes
 import time
 from typing import Any, Callable
 
+from .core.attack_profile import format_attack_startup_log
 from .core.combat_fsm import CombatFsm
 from .core.combat_movement import CombatMovement
 from .core.combat_gateway import create_attack_gateway
@@ -34,6 +34,7 @@ class CoreCombatEngine:
         self.stats = {
             "attacks": 0,
             "kills": 0,
+            "unknown": 0,
             "switches": 0,
             "mem_rows": 0,
             "current_target": 0,
@@ -47,6 +48,18 @@ class CoreCombatEngine:
         self._heartbeat_at = time.time()
         self._attack_range = 120.0
         self._m2_auto = True
+        self._skip_log_at: dict[str, float] = {}
+
+    def _log_skip(self, reason: str, detail: str = "") -> None:
+        now = time.time()
+        last = self._skip_log_at.get(reason, 0.0)
+        if now - last < 4.0:
+            return
+        self._skip_log_at[reason] = now
+        msg = f"[V2_COMBAT_SKIP] reason={reason}"
+        if detail:
+            msg += f" {detail}"
+        self.log(msg)
 
     @property
     def locked_target_id(self) -> int:
@@ -69,6 +82,11 @@ class CoreCombatEngine:
             self.state = "NO_WRITER"
             self.running = False
             self.log("[V2_CORE] start failed: PipeWriter required (bus_v2)")
+            return
+        ensure_route = getattr(self.mem, "ensure_dll_attack_route", None)
+        if callable(ensure_route) and not ensure_route():
+            self.state = "DLL_ROUTE_MISMATCH"
+            self.running = False
             return
         self._adapter = ProcessMemoryAdapter(self.mem)
         policy = targeting_policy_from_config(self.cfg)
@@ -111,9 +129,7 @@ class CoreCombatEngine:
             kill_stale_hp_sec=float(self.cfg.get("combat_kill_stale_hp_sec", 1.5)),
             kill_stale_min_attacks=int(self.cfg.get("combat_kill_stale_min_attacks", 2)),
             kill_blacklist_sec=float(self.cfg.get("combat_kill_blacklist_sec", 3.0)),
-            preempt_higher_tier=bool(
-                self.cfg.get("combat_preempt_higher_tier", True) and not m2_auto
-            ),
+            preempt_higher_tier=bool(self.cfg.get("combat_preempt_higher_tier", True)),
             stall_blacklist_sec=float(self.cfg.get("combat_stall_blacklist_sec", 8.0)),
             movement=movement,
             mem=self.mem,
@@ -126,18 +142,13 @@ class CoreCombatEngine:
             ),
             m2_max_wait_death_sec=float(self.cfg.get("combat_m2_max_wait_death_sec", 8.0)),
             m2_auto_stale_hp_sec=float(self.cfg.get("combat_m2_stale_hp_sec", 4.0)),
+            log=self.log,
         )
-        if bool(self.cfg.get("auto_pickup_enabled", True)):
+        if bool(self.cfg.get("auto_pickup_enabled", False)):
             self.pickup_helper.setup_shellcode(self.mem, writer=self.writer)
-        dll_ms = int(self.cfg.get("dll_attack_rate_min_interval_ms", 280))
-        dll_cap = int(self.cfg.get("dll_attack_rate_max_per_minute", 240))
-        self.log(
-            f"[V2_CORE] bus_v2 "
-            f"m2_auto_attack={'on' if m2_auto else 'off'} "
-            f"(1 call/target, game auto-hits) "
-            f"gateway=pipe_sync "
-            f"dll={dll_ms}ms/{dll_cap}/min"
-        )
+        gw_class = type(gateway).__name__
+        self.log(format_attack_startup_log(self.cfg))
+        self.log(f"[V2_CORE] gateway={gw_class}")
 
     def _record_pickup(self) -> None:
         self.stats["pickups"] = int(self.stats.get("pickups", 0)) + 1
@@ -170,7 +181,17 @@ class CoreCombatEngine:
         self.log("[V2_CORE] resume from dialog")
 
     def tick(self, snapshot=None) -> None:
-        if not self.running or not self._fsm or not self._adapter:
+        if not self.running:
+            self._log_skip(
+                "not_running",
+                f"state={self.state} paused_for_dialog={self.paused_for_dialog} fsm={bool(self._fsm)}",
+            )
+            return
+        if not self._fsm or not self._adapter:
+            self._log_skip(
+                "not_running",
+                f"state={self.state} fsm={bool(self._fsm)} adapter={bool(self._adapter)}",
+            )
             return
         if snapshot is not None:
             self._tick_bus(snapshot)
@@ -210,6 +231,12 @@ class CoreCombatEngine:
 
         res = self._fsm.tick(runtime)
 
+        br = str(res.blocked_reason or "")
+        if br in ("no_target", "no_candidates"):
+            self._fsm.log_target_none(runtime, br)
+        elif br in ("post_kill_delay", "player_not_ok"):
+            self._log_skip(br, f"pick={res.pick_reason or '-'}")
+
         self.stats["mem_rows"] = len(runtime.monsters)
         self.stats["current_target"] = int(self._fsm.locked_target_id or 0)
         self.state = (
@@ -221,7 +248,7 @@ class CoreCombatEngine:
         if res.attack_attempted and res.attack_ok:
             self.stats["attacks"] += 1
             tid = f"0x{res.target_id:08X}" if res.target_id else "?"
-            tier = res.pick_reason if res.pick_reason in ("P0", "P1", "P2", "P3", "P4") else ""
+            tier = res.pick_reason if res.pick_reason in ("P0", "P1", "P1.5", "P2", "P3", "P4", "P5") else ""
             ok = "ok" if res.attack_ok else "fail"
             detail = res.attack_detail or "-"
             if res.attack_ok or "rate" in detail or now - self._last_log_at >= 2.0:
@@ -237,20 +264,16 @@ class CoreCombatEngine:
             in (
                 "target_cleared",
                 "target_cleared_stale_hp",
-                "target_cleared_timeout",
                 "target_gone",
+                "hp_zero",
             )
             and prev_lock
         ):
             self.stats["kills"] += 1
-            nxt = int(self._fsm.locked_target_id or 0)
-            if res.attack_attempted and nxt and nxt != prev_lock:
-                self.log(
-                    f"[V2_CORE] kill 0x{prev_lock:08X} -> attack 0x{nxt:08X} "
-                    f"(fast chain — raise combat_post_kill_delay_sec if game crashes)"
-                )
-            else:
-                self.log(f"[V2_CORE] kill 0x{prev_lock:08X} reason={res.blocked_reason}")
+            self.log(f"[V2_CORE] kill 0x{prev_lock:08X} reason={res.blocked_reason}")
+        elif res.blocked_reason == "target_cleared_timeout" and prev_lock:
+            self.stats["unknown"] = self.stats.get("unknown", 0) + 1
+            self.log(f"[V2_CORE] unknown 0x{prev_lock:08X} reason=target_cleared_timeout")
 
         if (
             res.blocked_reason.startswith("preempt_")
@@ -281,42 +304,3 @@ class CoreCombatEngine:
             CoreState.PAUSED: "PAUSED",
             CoreState.REST: "RESTING",
         }.get(st, str(st.value))
-
-    def _compute_quiz_answer(self, a2: int, a3: int, op: int) -> int:
-        # op: 1=+ 2=- 3=字符串拼接(58,96→5896) 4=取尾数位
-        if op == 1:
-            return a2 + a3
-        if op == 2:
-            return a2 - a3
-        if op == 3:
-            return int(str(a2) + str(a3))
-        if op == 4:
-            s = str(abs(a2))
-            if a3 <= 0 or a3 > len(s):
-                return 0
-            return int(s[-a3:])
-        return a2 + a3
-
-    def _type_answer(self, answer: int) -> None:
-        if not self.mem or not self.mem.pid:
-            return
-        hwnd = None
-        try:
-            from .windows import find_window_by_pid
-
-            hwnd = find_window_by_pid(self.mem.pid)
-        except Exception as exc:
-            from .log_util import log_exception
-
-            log_exception(self.log, "[V2_QUIZ] find_window", exc)
-        if not hwnd:
-            return
-        s = str(answer)
-        self.log(f"[V2_QUIZ] typing answer={s}")
-        for ch in s:
-            ctypes.windll.user32.PostMessageW(hwnd, 0x0100, ord(ch), 0)
-            ctypes.windll.user32.PostMessageW(hwnd, 0x0102, ord(ch), 0)
-            time.sleep(0.02)
-        ctypes.windll.user32.PostMessageW(hwnd, 0x0100, 0x0D, 0)
-        ctypes.windll.user32.PostMessageW(hwnd, 0x0102, 0x0D, 0)
-        self.log("[V2_QUIZ] answer submitted")

@@ -14,7 +14,11 @@ def row_alive_by_hp(hp: int, max_hp: int) -> bool:
 
 
 def row_alive(mem: Any | None, obj: int, hp: int, max_hp: int) -> bool:
-    """RPM tree + radar + snapshot_bridge use the same rule."""
+    """RPM tree + radar + snapshot_bridge use the same rule.
+
+    ``mem.is_dead`` is debounced (N consecutive raw signatures + min sec);
+    avoids OR-flash on obj+0x00/0x28 while the mob is still alive in-game.
+    """
     if not row_alive_by_hp(hp, max_hp):
         return False
     if mem is None or not obj:

@@ -1,0 +1,41 @@
+name: A号交货给后勤
+version: 1
+
+vars:
+  后勤人员: 2003年的后勤
+
+watchdog:
+  no_action_sec: 30
+  action: restart_script
+
+steps:
+  - combat_off
+
+  - go_home:
+      method: hotkey
+      timeout: 15
+
+  - follow_target:
+      player_var: 后勤人员
+      range: 80
+      timeout: 30
+
+  - player_trade_open:
+      target_var: 后勤人员
+      timeout: 10
+
+  - player_trade_put:
+      mode: give_list
+      items:
+        - 苹果
+        - 木箭
+      timeout: 20
+
+  - player_trade_confirm:
+      timeout: 5
+
+  - player_trade_wait_done:
+      timeout: 20
+
+  - log:
+      message: "已完成交货"
