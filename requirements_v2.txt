@@ -1,4 +1,5 @@
 pywin32
 psutil
+pyyaml
 # 注意：ultralytics、opencv 已移除，仅 YOLO/VU 废弃模块使用
 # 若需 YOLO 功能，请安装：pip install ultralytics opencv-python pillow

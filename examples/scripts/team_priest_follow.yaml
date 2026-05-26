@@ -1,0 +1,29 @@
+# P7-A example — team chat flow (dry-run only)
+name: 祭祀跟随队长指令
+version: 1
+role: 祭祀
+
+watchdog:
+  no_action_sec: 30
+  action: restart_script
+
+steps:
+  - loop:
+      max: 2
+      while: true
+      steps:
+        - listen_chat:
+            channel: team
+            sender: leader
+            pattern: "祭祀,跟我来\\[(-?\\d+),(-?\\d+)\\]"
+            save:
+              x: target_x
+              y: target_y
+        - follow_target:
+            x: "{{target_x}}"
+            y: "{{target_y}}"
+            range: 80
+            timeout: 30
+        - send_chat:
+            channel: team
+            text: "祭祀已到位"
