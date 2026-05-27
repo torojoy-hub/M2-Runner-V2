@@ -1,141 +1,189 @@
 # Cursor Current Task
 
 Owner: Cursor-Auto  
-Updated: 2026-05-26
+Updated: 2026-05-27
 
-## Active: P7-A — Script Schema + Dry-run
+## 收口审计（本轮 — 不新增功能）
 
-**状态：** parser / validator / dry-run **就绪** — 见 `docs/SCRIPT_COMMANDS.md`
-
-**不接：** Service、DLL、RPM、键鼠、eval、`app.py` 主流程
-
-**Smoke：** `python tools/smoke_script_schema.py`
+**约束：** 本轮审计**不**再改战斗逻辑、DLL、答题逻辑、`app.py` 主循环；仅维护本文与交付分类。
 
 ---
 
-## Done: P4 — Pickup System
+## 当前稳定主线（一句话）
 
-**结论：** **ARCH_READY** / **PASS_WITH_NOTES** — 见 `docs/PICKUP_SYSTEM.md`
-
-**主线：** `PickupService` → `PickupHelper` → pipe `scan_ground`/`ground_pickup` → DLL **TimerProc** `timer_do_pickup`（**非** shellcode 默认路径）
-
-**默认：** `auto_pickup_enabled=false` — **不开启拾取**
-
-**禁止：** 扩大 `0x00400000` shellcode、第二套拾取 FSM、本轮 RUNTIME 实机
-
----
-
-## Done: P3 — Potion System
-
-**结论：** **ARCH_READY** / **PASS_WITH_NOTES** — 见 `docs/POTION_SYSTEM.md`
-
-**主线：** `PotionService` → `potion.PotionManager`（独立线程）→ `read_hp_mp` → `scan_inventory_rpm` → `use_item_self(instance_id)` → verify
-
-**禁止：** 第二 FSM、`0x00A20920` 直调、默认 `use_item_action` fallback、mock 代 RUNTIME
-
----
-
-## Done: P2 — Quiz System
-
-**结论：** **ARCH_READY**（非 RUNTIME_READY）— 见 `docs/QUIZ_SYSTEM.md`
-
-**主线：** `QuizService` → DLL `quiz_state`/`read_quiz_capture` → `compute_answer` → 键盘+坐标确认 → 清理 pause → 恢复 combat
-
-**禁止：** `quiz_guard`、第二 FSM、pipe/OCR fallback 默认开
-
----
-
-## Done: P1 — Memory / DLL Contract
-
-**前提：** P0 攻击基线 ~1h 稳定；C-006D PASS；版本已备份。  
-**本轮：** 不写业务功能；不改 FSM / 答题 / 吃药 / 拾取 / 补给 / `app.py` 主流程。
-
-### 状态
-
-| 项 | 结果 |
+| 域 | 状态 |
 |----|------|
-| 唯一生产 DLL 配置 | `m2_attack_dll/m2_attack_dll2.dll` — **PASS** |
-| DLL 运维硬规则入文档 | `docs/MEMORY_DLL_CONTRACT.md` §0 — **DONE** |
-| build_info / route 拒攻 | `process_memory/dll.py` + `core_combat_plugin` — **已实现** |
-| 产物清单 | `docs/P1_DLL_ARTIFACT_INVENTORY.md` — **只列不删** |
-| smoke | `tools/smoke_p1_memory_dll_contract.py` — **OK** |
-
-### DLL 运维硬规则（任何 DLL 改动必守）
-
-1. 执行 `m2_attack_dll/build_and_copy.bat`
-2. **完全关闭** `game_m2.exe`
-3. **重新打开**游戏
-4. **重启 Runner**，对新进程 **重新注入** DLL
-5. 检查 Runner 启动日志
-
-若出现：
-
-```text
-[V2_DLL] TEST_INVALID WARN already_injected ...
-```
-
-则：
-
-- 当前 DLL 测试 **无效**
-- 以 **进程内已加载 DLL** 为准；磁盘 `m2_attack_dll2.dll` 可能未生效
-- **不允许 PASS**；不得在此基础上分析攻击/答题等业务
-- 必须重启游戏并重新注入后再测
-
-**原因：** Windows 不会在替换磁盘 DLL 后自动更新已注入模块。  
-**准绳：** `docs/MEMORY_DLL_CONTRACT.md` §0 · `runner_v2/core/dll_ops.py`
+| **攻击** | 稳定主线 **`attack_path=timer_wrapper_0522`** → `M2_CMD_ATTACK` → DLL Timer `0x292F50`（**ATTACK_BASELINE_READY**，非 RUNTIME_READY） |
+| **答题** | **实机成功至少 1 次**；无限重答 / `PAUSED_DIALOG_P0` 残留已修（post-submit 不再按时间清 `_typed_key`）；**success 计数**已改为清理时立即 finalize；**连续长跑验收进行中** |
+| **登录** | **P1 infra 完成**（`runner_v2/login/` + dry-run + `HwndInputDriver`）；**未接 `app.py`**，坐标仍为占位 |
+| **拾取** | **事件化**（`pickup_events.py` + `PickupService` 集成）；**`auto_pickup_enabled=false` 默认关闭**，不得默认开启 |
+| **R015 地图/门** | UI + pipe 链路已接；**`pf_dump` 实机 FAIL**（pipe `result≠1` 或 `%TEMP%` 无有效 txt → `logs/pathfind` **0 bytes**）；**AC 实机未 PASS** |
+| **R014B move_to** | 此前实机 **PASS**（`SetPathfindDest` 主线程）；与 R015 导出独立 |
 
 ---
 
-## Attack Route（冻结 — 勿在 P1 改动）
+## DLL 运维（任何实机前必做）
 
-```text
-Python:  client.attack()  →  M2_CMD_ATTACK
-DLL:     pipe_submit_main_cmd → TimerProc → wrapper @ 0x292F50
-Profile: attack_path=timer_wrapper_0522 (resolve_attack_path 强制)
-Route:   attack=dual_path;direct=pipe_thread;timer=M2_CMD_ATTACK+wrapper
-```
-
-**拒绝（`[V2_FATAL]` + `DLL_ROUTE_MISMATCH`）：**
-
-```text
-attack=pipe_thread_direct_legacy;timer_attack=false
-```
-
-**禁止：** `attack_direct_now` fallback · 第二攻击路径 · 新 DLL 命令 · 新 fallback。
+1. `m2_attack_dll\build_and_copy.bat`
+2. **完全退出** `game_m2.exe`
+3. 重开游戏 → Runner **重新注入**（勿信 `attached existing dll` 即最新磁盘 DLL）
+4. 失败时查 `%TEMP%\attack_diag_<pid>.log` 中 `PF_DUMP` / `MOVE_TO` 行
 
 ---
 
-## P1 交付索引
+## 改动文件分类表
 
-| 文档 | 用途 |
+### A — Runtime（Runner 主进程 / 注入后生效）
+
+| 文件 | 主题 | 实机 |
+|------|------|------|
+| `runner_v2/core/offsets.py` | `SET_PATHFIND_DEST` RVA | 已 PASS（R014B） |
+| `runner_v2/core/combat_fsm.py` | FSM 小改 | 随攻击基线 |
+| `runner_v2/core/dll_ops.py` | DLL route / 诊断 | 注入后 |
+| `runner_v2/core_combat_plugin.py` | 战斗插件 | 攻击基线 |
+| `runner_v2/m2_pipe_client.py` | `pf_dump` 校验 `result==1`、quiz 包 | 答题 / R015 |
+| `runner_v2/manager.py` | quiz pause 恢复、`PAUSED_DIALOG_P0` 强制 resume | 答题 |
+| `runner_v2/pipe_gateway.py` | dialog / quiz / move_to / pf | 答题 / 路线 |
+| `runner_v2/pipe_writer.py` | `force_dialog_refresh` | 答题 |
+| `runner_v2/process_memory/dll.py` | `pf_dump` / `move_to` 封装 | R015 / R014B |
+| `runner_v2/services/quiz_service.py` | 答题 FSM、post-submit 清理、tracker finalize | **连续验收中** |
+| `runner_v2/services/pickup_service.py` | 拾取事件队列 | 默认关 |
+| `runner_v2/pickup_helper.py` | 拾取辅助 | 默认关 |
+| `runner_v2/pickup_events.py` | 拾取事件模型 | 默认关 |
+| `runner_v2/event_bus.py` | 事件字段 | 随服务 |
+| `runner_v2/config.py` | `dialog_post_submit_clear_sec`、`pickup_*` 默认 | 配置 |
+| `runner_v2/quiz_runtime_tracker.py` | 答题统计 / P2 进度 UI 数据 | 答题 |
+| `runner_v2/quiz_ui.py` | 答题 Tab 只读面板 | UI |
+| `runner_v2/route_portal_ui.py` | 地图/门 Tab、`连接 DLL` | R015 |
+| `runner_v2/pathfind_dump_util.py` | dump 等待/复制 | R015 |
+| `runner_v2/login/*` | 登录 P1（**未接 app**） | 仅 smoke |
+| `runner_v2/app.py` | **仅 UI**：答题 Tab、地图/门 Tab、去掉 `_drain_logs` 里 10Hz `refresh_route_map` | 不重改主循环 |
+
+### B — Runtime（DLL — 需重编译 + 重注入）
+
+| 文件 | 主题 | 实机 |
+|------|------|------|
+| `m2_attack_dll/m2_attack_dll.c` | `MOVE_TO` 主线程、`PF_DUMP` V2/V1、quiz hook、diag | **R015 待 PASS** |
+| `m2_attack_dll/m2_attack_dll.h` | 命令/结构 | 同上 |
+| `m2_attack_dll/m2_attack_dll.def` | 导出 | 同上 |
+| `m2_attack_dll/offsets_from_python.h` | 偏移同步 | 同上 |
+| `m2_attack_dll/build_and_copy.bat` | 构建脚本 | 运维 |
+
+### C — Docs / Evidence（不进进程）
+
+| 文件 | 用途 |
 |------|------|
-| `docs/MEMORY_DLL_CONTRACT.md` | 契约 SSOT、§0 运维、四一致、offset |
-| `docs/MODULE_STATUS.md` | P1 ARCH_READY 表 |
-| `docs/P1_DLL_ARTIFACT_INVENTORY.md` | 旧 DLL / tmp / archive 清单 |
-| `tools/smoke_p1_memory_dll_contract.py` | 配置路径 + already_injected 无效 |
+| `docs/REQ_ROUTE_PORTAL_DUMP_UI.md` | R015 需求 |
+| `docs/PICKUP_EVENT_DESIGN.md` | 拾取事件设计 |
+| `docs/SCRIPT_COMMAND_SERVICE_MAP.md` | 脚本映射 |
+| `docs/MODULE_STATUS.md` | 模块状态（+7 行本轮） |
+| `reverse/evidence/r014b_pathfind_moveto.md` | R014B 证据 |
+| `reverse/evidence/r015_route_portal_ui_acceptance.md` | R015 AC 表（待填实机） |
+| `reverse/evidence/chat_service_contract.md` | 聊天契约更新 |
+
+### D — Tools / Smoke（开发机 `python tools/...`）
+
+| 文件 | 用途 |
+|------|------|
+| `tools/smoke_quiz_pause_clear.py` | 答题 pause 清理 |
+| `tools/smoke_quiz_tracker.py` | tracker |
+| `tools/smoke_pickup_event.py` | 拾取事件 |
+| `tools/smoke_login_infra.py` | 登录 dry-run |
+| `tools/smoke_login_real_probe.py` | 登录 HWND P1 |
+| `tools/smoke_r015_route_portal_ui.py` | R015 无头链 |
+| `tools/m2_dump_pathfind_portals.py` | 门户 dump CLI |
+| `tools/r014a_route_portal_probe.py` | 路线 probe |
+| `tools/pf_dump_test.py` | pf_dump 测试 |
+| `tools/smoke_p1_memory_dll_contract.py` | P1 契约 |
+| `tools/sync_dll_offsets.py` | 偏移同步 |
+
+### E — Config / Gitignore（本地）
+
+| 文件 | 用途 |
+|------|------|
+| `configs/accounts.example.yaml` | 登录示例（无真密码） |
+| `.gitignore` | `+ configs/accounts.yaml` |
+
+---
+
+## 哪些是 runtime 代码
+
+**算 runtime（游戏 + Runner 跑起来会用）：**
+
+- 上表 **A + B** 全部
+- `app.py` 中：ServiceManager 装配、`QuizService`/`PickupService`、Writer/Radar 主循环 — **未改主循环逻辑**；本轮只加 Tab / 去掉地图 10Hz 刷屏
+
+**不算 runtime（仓库内但进程不加载）：**
+
+- **C** 全部、`tools/*`、`configs/accounts.example.yaml`
+
+**隔离 runtime（可 import，未接 app）：**
+
+- `runner_v2/login/*` 全套
+
+---
+
+## 哪些只是 docs / tools
+
+- **Docs：** `docs/REQ_*`、`docs/PICKUP_*`、`docs/SCRIPT_*`、`docs/MODULE_STATUS.md`
+- **Evidence：** `reverse/evidence/r014b_*`、`r015_*`、`chat_service_contract.md`
+- **Tools/Smoke：** `tools/smoke_*`、`m2_dump_pathfind_portals.py`、`r014a_route_portal_probe.py` 等
+
+---
+
+## 哪些需要实机验收
+
+| 优先级 | 项 | 通过标准 | 当前 |
+|--------|-----|----------|------|
+| P0 | 攻击基线长跑 | 300 kill / 60 min，无永久 IDLE | 基线已有，**非 RUNTIME_READY** |
+| P0 | 答题连续 | 无无限重答；框消失后 `RUNNING` + success 计数 +1 | **进行中**（代码已修，待长跑） |
+| P1 | R015 `pf_dump` | `[V2_ROUTE_UI] portal dump OK`，`logs/pathfind/*.txt` **>0** 且含 `Portal=` | **FAIL**（0 bytes / pipe fail） |
+| P1 | R014B `move_to` | 角色走到目标、dist 下降 | **此前 PASS** |
+| P2 | 拾取事件 | 手动开 `auto_pickup_enabled` 后事件→拾取闭环 | **未默认测** |
+| P2 | 登录 P2 | 真实 hwnd + 坐标 + `LoginService` 到 DONE | **未开始**（P1 仅 infra） |
+
+---
+
+## Smoke 速查（本机无游戏）
+
+```powershell
+python tools/smoke_login_infra.py
+python tools/smoke_login_real_probe.py
+python tools/smoke_quiz_pause_clear.py
+python tools/smoke_quiz_tracker.py
+python tools/smoke_pickup_event.py
+python tools/smoke_script_schema.py
+python tools/smoke_p1_memory_dll_contract.py
+```
+
+R015 / pf_dump **必须实机**（DLL + 站在目标地图）。
 
 ---
 
 ## 已完成主线（勿回退）
 
-- **C-002** Service isolation（Quiz / Potion / Pickup / PauseToken）
-- **C-006C** DLL route 与 `timer_wrapper_0522` 对齐
-- **C-006D** 切图后 combat IDLE 诊断 + stale `combat.running` 恢复
+- **C-002** Service isolation
+- **C-006C** `timer_wrapper_0522` DLL route
+- **C-006D** combat IDLE / stale dialog 恢复
+- **C-003** 无 `quiz_guard`（`QuizService` 唯一）
 
 ---
 
-## 下一任务候选（非 P1）
+## Active / 下一候选
 
-- P0 攻击 **RUNTIME_READY**：300 kill / 60 min 长跑证据
-- `pickup_helper` shellcode 改 `module_base()`（P2，非 P1）
-- `tasks/cursor/C-003` quiz_guard 清理（若未关）
+| 任务 | 说明 |
+|------|------|
+| **答题连续验收** | 重启 Runner 后长跑，看 success/P2 与无 `PAUSED_DIALOG_P0` |
+| **R015 实机** | 重编译 DLL → 重注入 → 地图/门导出非空 txt |
+| **登录 P2** | 坐标配置 + 脚本接 `HwndInputDriver`（仍不进 app） |
+| **拾取** | 仅在有计划时手动开启并审事件队列 |
 
 ---
 
-## Stop Condition（P1）
+## Stop Condition（收口审计）
 
 审计交付完成时回复：
 
 ```text
-P1 Memory/DLL Contract 审计交付完成（见 chat 六项）
+项目收口审计完成（见 chat 分类表 + tasks/cursor/CURRENT.md）
 ```

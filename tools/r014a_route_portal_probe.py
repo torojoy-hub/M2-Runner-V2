@@ -38,8 +38,11 @@ except ImportError:
 
 LOG_PATH = ROOT / "logs" / "r014a_route_probe.log"
 
-# ROUTE_EXECUTION_POINTS.csv row: 大梁城下(17) -> 雲夢湖(16), direction east
-PORTAL_WALK_17_TO_16 = (-1666.480, 3579.071, 115.363)
+# ROUTE_EXECUTION_POINTS.csv row 466 (static graph inset — NOT RT-verified on 大梁):
+#   walk_to = (-1666.480, 3579.071, 115.363)  ← often unreachable / wrong sector
+# CE manual (2026-05-24 bidirectional portal RT): 大梁城下 stand near door ~ (-1922, 2830)
+PORTAL_WALK_17_TO_16_CSV = (-1666.480, 3579.071, 115.363)
+PORTAL_WALK_17_TO_16 = (-1922.0, 2830.0, 0.0)  # CE RT; z=0 → DLL uses current unit Z
 SCENE_HINTS = {
     17: ("大梁城下", ("snm17",)),
     16: ("雲夢湖", ("snm16",)),
@@ -65,6 +68,15 @@ def log(msg: str, lines: list[str]) -> None:
 
 def _noop_log(_msg: str) -> None:
     pass
+
+
+def pid_alive(pid: int) -> bool:
+    if not psutil:
+        return True
+    try:
+        return psutil.pid_exists(int(pid))
+    except Exception:
+        return False
 
 
 def pick_pid_auto() -> int:
@@ -146,6 +158,11 @@ def main() -> int:
     ap.add_argument("--target-x", type=float, default=PORTAL_WALK_17_TO_16[0])
     ap.add_argument("--target-y", type=float, default=PORTAL_WALK_17_TO_16[1])
     ap.add_argument("--target-z", type=float, default=PORTAL_WALK_17_TO_16[2])
+    ap.add_argument(
+        "--use-csv-target",
+        action="store_true",
+        help="use ROUTE_EXECUTION_POINTS.csv static inset (-1666,3579) instead of CE portal (~-1922,2830)",
+    )
     args = ap.parse_args()
 
     lines: list[str] = []
@@ -153,11 +170,14 @@ def main() -> int:
     if args.auto_pid or pid <= 0:
         pid = pick_pid_auto()
         log(f"auto pid={pid}", lines)
+    elif not pid_alive(pid):
+        log(f"pid={pid} not running — restart game or use --auto-pid", lines)
+        return 2
 
     cfg = load_config()
     mem = ProcessMemory(cfg, lambda m: log(m, lines))
     if not mem.open(pid):
-        log(f"open pid={pid} FAILED", lines)
+        log(f"open pid={pid} FAILED (admin? game running?)", lines)
         return 2
 
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -165,6 +185,10 @@ def main() -> int:
 
     t0_scene = read_scene_snap(mem, lines)
     t0_xy = read_player_xy(mem, lines)
+    if not t0_xy:
+        log("ABORT: cannot read player xy — wrong pid, not in-game, or need admin", lines)
+        mem.close()
+        return 2
     if t0_scene and t0_scene.scene_id not in (0, 17):
         log(
             f"WARN: expected start scene_id=17 (大梁城下); got {t0_scene.scene_id}. "
@@ -173,6 +197,15 @@ def main() -> int:
         )
 
     tx, ty, tz = float(args.target_x), float(args.target_y), float(args.target_z)
+    if args.use_csv_target and args.target_x == PORTAL_WALK_17_TO_16[0] and args.target_y == PORTAL_WALK_17_TO_16[1]:
+        tx, ty, tz = PORTAL_WALK_17_TO_16_CSV
+        log(f"target source=ROUTE_EXECUTION_POINTS.csv static inset ({tx:.2f}, {ty:.2f}, {tz:.2f})", lines)
+    else:
+        log(
+            f"target source=CE portal default ({tx:.2f}, {ty:.2f}, {tz:.2f}); "
+            f"override with --target-x/y or stand+manual click coords",
+            lines,
+        )
     log(f"portal walk target=({tx:.2f}, {ty:.2f}, {tz:.2f}) z={tz:.2f}", lines)
 
     move_ok = False
@@ -181,7 +214,7 @@ def main() -> int:
         log(f"dll_pipe_ready={dll_ready}", lines)
         if dll_ready and hasattr(mem, "move_to"):
             move_ok = bool(mem.move_to(tx, ty, tz))
-            log(f"pipe move_to returned {move_ok} (DLL may still be stub — check logs/m2_diag)", lines)
+            log(f"[V2_ROUTE] move_to x={tx:.1f} y={ty:.1f} ok={move_ok} (check DLL diag MOVE_TO / restart game after rebuild)", lines)
         else:
             log("move_to SKIPPED: DLL pipe not ready", lines)
     else:

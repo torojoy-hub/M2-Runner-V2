@@ -235,6 +235,13 @@ P1 收敛方式：配置/DLL 路径 SSOT + 文档/校验；**无业务逻辑代�
 
 **RUNTIME_READY：** `docs/PICKUP_SYSTEM.md` §7（100 次 + 不卡死 + 不伤攻击）
 
+### P4 notes（事件化设计）
+
+- **当前设计**：`docs/PICKUP_EVENT_DESIGN.md` — 事件驱动方案，怪物死亡后局部扫描
+- **目标**：scan 次数 ≈ 死亡事件数，而非 tick 增长
+- **阻塞项**：`CombatFsm` 需发布 `PickupCandidateEvent`，`PickupService` 需订阅并延迟执行
+- **禁止**：常驻全局高频扫地、攻击中抢 TimerProc、无限重试
+
 ---
 
 ## P5 — 补给 / 交易 / NPC

@@ -187,6 +187,8 @@ class ServiceManager:
         else:
             if self.bus.runner_state == RunnerState.PAUSED_QUIZ:
                 self.bus.set_runner_state(RunnerState.RUNNING, "pause_cleared")
-            if self.combat and getattr(self.combat, "paused_for_dialog", False):
-                self.combat.resume_from_dialog()
+            if self.combat:
+                combat_st = str(getattr(self.combat, "state", "") or "")
+                if getattr(self.combat, "paused_for_dialog", False) or combat_st == "PAUSED_DIALOG_P0":
+                    self.combat.resume_from_dialog()
 

@@ -1,6 +1,7 @@
 """pf_dump_test — 调用 DLL PathFind dump"""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ except ImportError:
 ensure_project_root()
 
 from runner_v2.m2_pipe_client import M2PipeClient
+from runner_v2.pathfind_dump_util import pf_dump_temp_path, wait_for_dump_file
 
 log = lambda m: print(f"[PF_DUMP] {m}")
 
@@ -32,7 +34,7 @@ def main() -> None:
     rsp = pipe.pf_dump(scene_id)
     log(f"pf_dump: {'OK' if rsp else 'FAIL'}")
 
-    fpath = str(Path.home() / f"m2_pf_dump_scene{scene_id}.txt")
+    fpath = wait_for_dump_file(scene_id, pid, timeout_sec=8.0) or pf_dump_temp_path(scene_id, pid)
     log(f"Output: {fpath}")
 
     print(f"\n=== type {fpath} ===")

@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT))
 
 from runner_v2.core.offsets import (  # noqa: E402
     AttackCall,
+    RouteCall,
     GroundPickupCall,
     InventoryLayout,
     MonsterObject,
@@ -72,8 +73,10 @@ MAPPING: list[tuple[str, int]] = [
     ("OFFSET_PLAYER_ACTOR_UNIT", PlayerLayout.ACTOR_UNIT),
     ("OFFSET_PLAYER_UNIT_X", PlayerLayout.UNIT_WORLD_X),
     ("OFFSET_PLAYER_UNIT_Y", PlayerLayout.UNIT_WORLD_Y),
+    ("OFFSET_PLAYER_UNIT_Z", PlayerLayout.UNIT_WORLD_Z),
     ("ATTACK_WRAPPER_OFFSET", AttackCall.WRAPPER_RVA_LEGACY),
     ("ATTACK_DIRECT_OFFSET", AttackCall.CORE_RVA),
+    ("SET_PATHFIND_DEST_RVA", RouteCall.SET_PATHFIND_DEST_RVA),
     ("OFFSET_ITEM_SYSTEM", StageChild.ITEM_SYSTEM),
     ("QUIZ_HOOK_ADDR", QuizCall.CAPTURE_RVA),
     ("OFFSET_INVENTORY_VEC", InventoryLayout.VEC_FROM_ITEM_SYSTEM),

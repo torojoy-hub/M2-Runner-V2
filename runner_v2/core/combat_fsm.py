@@ -42,6 +42,9 @@ class CombatFsmContext:
     locked_target_id: int = 0
     locked_obj: int = 0
     locked_tier: str = ""
+    lock_x: float = 0.0
+    lock_y: float = 0.0
+    lock_name: str = ""
     attack_calls: int = 0
     pause_reason: str = ""
     last_tick_at: float = 0.0
@@ -50,6 +53,18 @@ class CombatFsmContext:
     last_hp_drop_at: float = 0.0
     dead_since: float = 0.0
     missing_since: float = 0.0
+
+
+@dataclass
+class MonsterKillInfo:
+    """Confirmed kill snapshot for event bus (last known monster coords)."""
+
+    monster_id: int
+    x: float
+    y: float
+    timestamp: float
+    target_name: str = ""
+    death_reason: str = ""
 
 
 @dataclass
@@ -63,6 +78,7 @@ class CombatTickResult:
     attack_detail: str = ""
     blocked_reason: str = ""
     move_attempted: bool = False
+    kill_info: MonsterKillInfo | None = None
 
 
 class NullAttackGateway:
@@ -198,6 +214,7 @@ class CombatFsm:
             )
 
         if self._ctx.locked_target_id:
+            self._refresh_lock_coords(snap)
             dead_reason = self._check_target_finished(snap, now)
             if dead_reason:
                 tid = int(self._ctx.locked_target_id)
@@ -205,6 +222,14 @@ class CombatFsm:
                 waited = now - self._ctx.lock_started_at if self._ctx.lock_started_at else 0.0
                 log_reason = self._death_log_label(snap, tid, dead_reason)
                 self._log_death(log_reason, tid, attacks, waited_sec=waited)
+                kill_info = MonsterKillInfo(
+                    monster_id=tid,
+                    x=float(self._ctx.lock_x),
+                    y=float(self._ctx.lock_y),
+                    timestamp=now,
+                    target_name=str(self._ctx.lock_name or ""),
+                    death_reason=log_reason,
+                )
                 if tid:
                     self._stall_blacklist[tid] = now + self._kill_blacklist_sec
                 self._reset_lock()
@@ -214,6 +239,7 @@ class CombatFsm:
                     state=CombatFsmState.IDLE,
                     blocked_reason=dead_reason,
                     target_id=tid,
+                    kill_info=kill_info,
                 )
 
         switch_reason = ""
@@ -424,6 +450,9 @@ class CombatFsm:
         self._ctx.locked_target_id = int(monster.monster_id)
         self._ctx.locked_obj = int(monster.obj)
         self._ctx.locked_tier = tier_label
+        self._ctx.lock_x = float(monster.x)
+        self._ctx.lock_y = float(monster.y)
+        self._ctx.lock_name = str(getattr(monster, "name", "") or "")
         self._ctx.attack_calls = 0
         self._ctx.lock_started_at = now
         self._ctx.last_seen_hp = int(monster.hp)
@@ -480,10 +509,26 @@ class CombatFsm:
             return False
         return bool(self._movement.approach(row, now))
 
+    def _refresh_lock_coords(self, snap: RuntimeSnapshot) -> None:
+        tid = int(self._ctx.locked_target_id)
+        if not tid:
+            return
+        row = self._find_monster_with_dist(snap, tid)
+        if row is None:
+            return
+        self._ctx.lock_x = float(row.x)
+        self._ctx.lock_y = float(row.y)
+        name = str(getattr(row, "name", "") or "").strip()
+        if name:
+            self._ctx.lock_name = name
+
     def _reset_lock(self) -> None:
         self._ctx.locked_target_id = 0
         self._ctx.locked_obj = 0
         self._ctx.locked_tier = ""
+        self._ctx.lock_x = 0.0
+        self._ctx.lock_y = 0.0
+        self._ctx.lock_name = ""
         self._ctx.attack_calls = 0
         self._ctx.lock_started_at = 0.0
         self._ctx.last_seen_hp = 0

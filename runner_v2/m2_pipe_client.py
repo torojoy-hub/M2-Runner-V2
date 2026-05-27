@@ -116,6 +116,7 @@ class QuizData:
     a3: int = 0
     op: int = 0
     anti_ptr: int = 0
+    hook_installed: bool = False
 
 
 @dataclass
@@ -124,6 +125,9 @@ class QuizCaptureData:
     a3: int = 0
     op: int = 0
     ok: bool = False
+    hook_installed: bool = False
+    diag_reason: int = -1
+    parse_ok: bool = True
 
 
 @dataclass
@@ -586,15 +590,18 @@ class M2PipeClient:
     def quiz_state(self) -> QuizData | None:
         """查询答题状态（读取内存，不依赖 OCR）"""
         req = self._build_req(CMD_QUIZ_STATE)
-        data = self._transact_read(req, 40)
+        data = self._transact_read(req, 44)
         if not data:
+            return None
+        if len(data) < 40:
             return None
         magic, status, active, cd, retry, cc = struct.unpack_from("<IIIIII", data, 0)
         if magic != PIPE_MAGIC:
             return None
-        a2 = a3 = op = anti = 0
-        if len(data) >= 40:
-            a2, a3, op, anti = struct.unpack_from("<IIII", data, 24)
+        a2, a3, op, anti = struct.unpack_from("<IIII", data, 24)
+        hook_installed = False
+        if len(data) >= 44:
+            hook_installed = bool(struct.unpack_from("<I", data, 40)[0])
         return QuizData(
             active=bool(active),
             countdown=int(cd),
@@ -603,18 +610,32 @@ class M2PipeClient:
             a3=int(a3),
             op=int(op),
             anti_ptr=int(anti),
+            hook_installed=hook_installed,
         )
 
     def read_quiz_capture(self) -> QuizCaptureData:
         """读取答题 Hook 捕获的 a2/a3/op（DLL 内直接 hook 007498F0）"""
         req = self._build_req(CMD_READ_QUIZ_CAPTURE)
-        data = self._transact_read(req, 24)  # 6 DWORDS
+        data = self._transact_read(req, 32)
         if not data or len(data) < 24:
-            return QuizCaptureData(ok=False)
+            return QuizCaptureData(ok=False, parse_ok=False)
         magic, status, a2, a3, op, cc = struct.unpack_from("<IIIIII", data, 0)
         if magic != PIPE_MAGIC:
-            return QuizCaptureData(ok=False)
-        return QuizCaptureData(a2=a2, a3=a3, op=op, ok=(status == STATUS_OK))
+            return QuizCaptureData(ok=False, parse_ok=False)
+        hook_installed = False
+        diag_reason = -1
+        if len(data) >= 32:
+            hook_installed = bool(struct.unpack_from("<I", data, 24)[0])
+            diag_reason = int(struct.unpack_from("<I", data, 28)[0])
+        return QuizCaptureData(
+            a2=int(a2),
+            a3=int(a3),
+            op=int(op),
+            ok=(status == STATUS_OK),
+            hook_installed=hook_installed,
+            diag_reason=diag_reason,
+            parse_ok=True,
+        )
 
     def quiz_submit(self, answer: int = 0) -> bool:
         """主线程 Timer 填答案 + 确认；rsp.result=1 成功，其它为 DLL 错误码(2~5)"""
@@ -772,10 +793,22 @@ class M2PipeClient:
         return rsp is not None and rsp.ok
 
     def pf_dump(self, scene_id: int) -> bool:
-        """调用 0x00D96800 导出 PathFind dump 到桌面 txt"""
+        """主线程 PathFind dump → %TEMP%\\m2_pf_dump_scene*.txt (pipe result must be 1)."""
         req = self._build_req(CMD_PF_DUMP, int(scene_id))
-        rsp = self._transact(req)
-        return rsp is not None and rsp.ok
+        rsp = self._transact(req, timeout_ms=12000)
+        if rsp is None:
+            self.log("[V2_PIPE] pf_dump FAIL: no response")
+            return False
+        if not rsp.ok:
+            self.log(f"[V2_PIPE] pf_dump FAIL: status={rsp.status}")
+            return False
+        if int(rsp.result) != 1:
+            self.log(
+                f"[V2_PIPE] pf_dump FAIL: result={rsp.result} "
+                f"(see %TEMP%\\attack_diag_{self.pid}.log PF_DUMP lines)"
+            )
+            return False
+        return True
 
     def scan_inventory(self) -> InvScanResponse:
         """通过DLL扫描背包物品"""

@@ -1,4 +1,3 @@
-LIBRARY m2_attack_dll2
 EXPORTS
     M2_StartPipeServer
     M2_StopPipeServer

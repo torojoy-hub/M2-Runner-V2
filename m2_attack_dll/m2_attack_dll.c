@@ -118,15 +118,17 @@ static volatile DWORD g_quiz_anti = 0;  /* ECX at hook time = anti object */
  * ================================================================ */
 
 /* RW allocate then RX — avoid permanent RWX pages */
-static BYTE* m2_alloc_executable(SIZE_T size) {
+static BYTE* m2_alloc_code_buffer(SIZE_T size) {
     BYTE* p = (BYTE*)VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!p) return NULL;
-    DWORD old = 0;
-    if (!VirtualProtect(p, size, PAGE_EXECUTE_READ, &old)) {
-        VirtualFree(p, 0, MEM_RELEASE);
-        return NULL;
-    }
     return p;
+}
+
+static BOOL m2_protect_code_rx(BYTE* p, SIZE_T size) {
+    DWORD old = 0;
+    if (!p || size == 0) return FALSE;
+    if (!VirtualProtect(p, size, PAGE_EXECUTE_READ, &old)) return FALSE;
+    FlushInstructionCache(GetCurrentProcess(), p, size);
+    return TRUE;
 }
 
 static BOOL find_game_module(void) {
@@ -151,6 +153,64 @@ static BOOL find_game_module(void) {
 
 static BOOL ensure_game_module(void) {
     return g_game_base != NULL || find_game_module();
+}
+
+static void diag_log(const char* fmt, ...);
+
+/* In-process inject: main exe base is always GetModuleHandle(NULL). */
+static BOOL resolve_game_base_for_hook(void) {
+    char path[MAX_PATH];
+    if (g_game_base) return TRUE;
+    if (find_game_module()) {
+        path[0] = '\0';
+        if (GetModuleFileNameA(g_game_base, path, MAX_PATH) > 0) {
+            diag_log("QUIZ_HOOK resolve base=0x%08X via snapshot path=%s",
+                     (unsigned)(DWORD_PTR)g_game_base, path);
+        }
+        return TRUE;
+    }
+    {
+        HMODULE hm = GetModuleHandleA(NULL);
+        if (hm) {
+            path[0] = '\0';
+            if (GetModuleFileNameA(hm, path, MAX_PATH) > 0) {
+                g_game_base = hm;
+                diag_log("QUIZ_HOOK resolve base=0x%08X via GetModuleHandle(NULL) path=%s",
+                         (unsigned)(DWORD_PTR)g_game_base, path);
+                return TRUE;
+            }
+        }
+    }
+    {
+        HMODULE hm = GetModuleHandleA("game_m2.exe");
+        if (hm) {
+            g_game_base = hm;
+            diag_log("QUIZ_HOOK resolve base=0x%08X via GetModuleHandle(game_m2.exe)",
+                     (unsigned)(DWORD_PTR)g_game_base);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void quiz_hook_log_bytes(const char* label, const BYTE* p, int n) {
+    int i;
+    if (!p || n <= 0) return;
+    diag_log("%s (%d bytes):", label, n);
+    for (i = 0; i < n; i += 8) {
+        if (i + 7 < n)
+            diag_log("  +%02d: %02X %02X %02X %02X %02X %02X %02X %02X",
+                     i, p[i], p[i+1], p[i+2], p[i+3], p[i+4], p[i+5], p[i+6], p[i+7]);
+        else {
+            char line[128];
+            int pos = 0;
+            int j;
+            pos += _snprintf(line + pos, sizeof(line) - pos, "  +%02d:", i);
+            for (j = i; j < n && pos < (int)sizeof(line) - 4; j++)
+                pos += _snprintf(line + pos, sizeof(line) - pos, " %02X", p[j]);
+            diag_log("%s", line);
+        }
+    }
 }
 
 static BOOL resolve_attack_wrapper(void) {
@@ -315,54 +375,170 @@ static void build_quiz_shellcode(BYTE* buf, DWORD trampoline_addr) {
 }
 
 BOOL install_quiz_hook(void) {
-    if (g_quiz_hook_installed) return TRUE;
-    if (!g_game_base) return FALSE;
+    BYTE* target = NULL;
+    BYTE orig10[10];
+    BYTE after5[5];
+    BYTE jmp_inst[5];
+    DWORD old_prot = 0;
+    BOOL vp_ok = FALSE;
+    BOOL vp_restore_ok = FALSE;
+    SYSTEM_INFO si;
+    BYTE* page_base = NULL;
+    DWORD page_size = 0;
+    int attempt;
 
-    DWORD target = (DWORD)g_game_base + QUIZ_HOOK_ADDR;
-    diag_log("QUIZ_HOOK target=0x%08X", (unsigned int)target);
+    if (g_quiz_hook_installed) {
+        diag_log("QUIZ_HOOK already installed=1");
+        return TRUE;
+    }
+
+    for (attempt = 0; attempt < 10 && !g_game_base; attempt++) {
+        if (!resolve_game_base_for_hook()) {
+            Sleep(100);
+        }
+    }
+
+    diag_log("QUIZ_HOOK install begin attempt=%d g_game_base=0x%08X size=0x%08X",
+             attempt, (unsigned)(DWORD_PTR)g_game_base, (unsigned)g_game_size);
+    diag_log("QUIZ_HOOK QUIZ_HOOK_ADDR=0x%08X", (unsigned)QUIZ_HOOK_ADDR);
+
+    if (!g_game_base) {
+        diag_log("QUIZ_HOOK install FAILED reason=no_game_base err=%lu",
+                 (unsigned long)GetLastError());
+        diag_log("QUIZ_HOOK g_quiz_hook_installed=%d", (int)g_quiz_hook_installed);
+        return FALSE;
+    }
+
+    target = (BYTE*)g_game_base + QUIZ_HOOK_ADDR;
+    diag_log("QUIZ_HOOK target absolute=0x%08X (base+RVA)",
+             (unsigned)(DWORD_PTR)target);
+
+    memset(orig10, 0, sizeof(orig10));
+    __try {
+        memcpy(orig10, (void*)target, 10);
+        quiz_hook_log_bytes("QUIZ_HOOK orig10", orig10, 10);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        diag_log("QUIZ_HOOK install FAILED reason=read_orig exception=0x%08X",
+                 (unsigned)GetExceptionCode());
+        diag_log("QUIZ_HOOK g_quiz_hook_installed=%d", (int)g_quiz_hook_installed);
+        return FALSE;
+    }
+
+    if (orig10[0] == 0xE9) {
+        diag_log("QUIZ_HOOK install FAILED reason=already_jmp at target");
+        diag_log("QUIZ_HOOK g_quiz_hook_installed=%d", (int)g_quiz_hook_installed);
+        return FALSE;
+    }
 
     __try {
         /* 1. Save original 5 bytes */
         memcpy(g_quiz_hook_orig, (void*)target, 5);
 
         /* 2. Allocate code (shellcode) */
-        g_quiz_hook_code = m2_alloc_executable(64);
-        if (!g_quiz_hook_code) { diag_log("QUIZ_HOOK FAIL alloc code"); return FALSE; }
+        g_quiz_hook_code = m2_alloc_code_buffer(64);
+        if (!g_quiz_hook_code) {
+            diag_log("QUIZ_HOOK install FAILED reason=alloc_code err=%lu",
+                     (unsigned long)GetLastError());
+            goto fail_cleanup;
+        }
 
         /* 3. Allocate trampoline (5 bytes original + jmp back) */
-        g_quiz_hook_trampoline = m2_alloc_executable(16);
+        g_quiz_hook_trampoline = m2_alloc_code_buffer(16);
         if (!g_quiz_hook_trampoline) {
-            VirtualFree(g_quiz_hook_code, 0, MEM_RELEASE);
-            g_quiz_hook_code = NULL;
-            diag_log("QUIZ_HOOK FAIL alloc trampoline"); return FALSE;
+            diag_log("QUIZ_HOOK install FAILED reason=alloc_trampoline err=%lu",
+                     (unsigned long)GetLastError());
+            goto fail_cleanup;
         }
 
         /* 4. Build trampoline: original 5 bytes + jmp back to target+5 */
         memcpy(g_quiz_hook_trampoline, g_quiz_hook_orig, 5);
-        DWORD jmp_back = (target + 5) - ((DWORD)g_quiz_hook_trampoline + 5 + 5);
-        g_quiz_hook_trampoline[5] = 0xE9;
-        *(DWORD*)(g_quiz_hook_trampoline + 6) = jmp_back;
+        {
+            DWORD tramp_addr = (DWORD)(DWORD_PTR)g_quiz_hook_trampoline;
+            DWORD tgt_addr = (DWORD)(DWORD_PTR)target;
+            DWORD jmp_back = (tgt_addr + 5) - (tramp_addr + 5 + 5);
+            g_quiz_hook_trampoline[5] = 0xE9;
+            *(DWORD*)(g_quiz_hook_trampoline + 6) = jmp_back;
+            diag_log("QUIZ_HOOK trampoline=0x%08X jmp_back=0x%08X",
+                     (unsigned)tramp_addr, (unsigned)jmp_back);
+        }
 
         /* 5. Build shellcode at g_quiz_hook_code */
-        build_quiz_shellcode(g_quiz_hook_code, (DWORD)g_quiz_hook_trampoline);
+        build_quiz_shellcode(g_quiz_hook_code, (DWORD)(DWORD_PTR)g_quiz_hook_trampoline);
+        diag_log("QUIZ_HOOK shellcode=0x%08X", (unsigned)(DWORD_PTR)g_quiz_hook_code);
 
-        /* 6. Make target page writable and write JMP */
-        DWORD old_prot = 0;
-        VirtualProtect((void*)target, 5, PAGE_EXECUTE_READWRITE, &old_prot);
-        BYTE jmp_inst[5];
+        if (!m2_protect_code_rx(g_quiz_hook_trampoline, 16)) {
+            diag_log("QUIZ_HOOK install FAILED reason=protect_trampoline_rx err=%lu",
+                     (unsigned long)GetLastError());
+            goto fail_cleanup;
+        }
+        if (!m2_protect_code_rx(g_quiz_hook_code, 64)) {
+            diag_log("QUIZ_HOOK install FAILED reason=protect_code_rx err=%lu",
+                     (unsigned long)GetLastError());
+            goto fail_cleanup;
+        }
+
+        /* 6. VirtualProtect full page, write JMP, restore */
+        GetSystemInfo(&si);
+        page_size = si.dwPageSize ? si.dwPageSize : 4096;
+        page_base = (BYTE*)((DWORD_PTR)target & ~((DWORD_PTR)page_size - 1));
+
+        SetLastError(0);
+        vp_ok = VirtualProtect(page_base, page_size, PAGE_EXECUTE_READWRITE, &old_prot);
+        diag_log("QUIZ_HOOK VirtualProtect page=0x%08X size=%lu ok=%d old_prot=0x%08X err=%lu",
+                 (unsigned)(DWORD_PTR)page_base, (unsigned long)page_size,
+                 (int)vp_ok, (unsigned)old_prot, (unsigned long)GetLastError());
+        if (!vp_ok) {
+            diag_log("QUIZ_HOOK install FAILED reason=virtual_protect");
+            goto fail_cleanup;
+        }
+
         jmp_inst[0] = 0xE9;
-        *(DWORD*)(jmp_inst + 1) = (DWORD)g_quiz_hook_code - (target + 5);
+        *(DWORD*)(jmp_inst + 1) = (DWORD)((DWORD_PTR)g_quiz_hook_code - ((DWORD_PTR)target + 5));
+        diag_log("QUIZ_HOOK jmp rel32=0x%08X", (unsigned)*(DWORD*)(jmp_inst + 1));
+
         memcpy((void*)target, jmp_inst, 5);
-        VirtualProtect((void*)target, 5, old_prot, &old_prot);
+        FlushInstructionCache(GetCurrentProcess(), (void*)target, 5);
+
+        memcpy(after5, (void*)target, 5);
+        quiz_hook_log_bytes("QUIZ_HOOK after5", after5, 5);
+
+        vp_restore_ok = VirtualProtect(page_base, page_size, old_prot, &old_prot);
+        diag_log("QUIZ_HOOK VirtualProtect restore ok=%d err=%lu",
+                 (int)vp_restore_ok, (unsigned long)GetLastError());
+
+        if (after5[0] != 0xE9) {
+            diag_log("QUIZ_HOOK install FAILED reason=jmp_verify mismatch");
+            if (vp_ok) {
+                VirtualProtect(page_base, page_size, PAGE_EXECUTE_READWRITE, &old_prot);
+                memcpy((void*)target, g_quiz_hook_orig, 5);
+                FlushInstructionCache(GetCurrentProcess(), (void*)target, 5);
+                VirtualProtect(page_base, page_size, old_prot, &old_prot);
+            }
+            goto fail_cleanup;
+        }
 
         g_quiz_hook_installed = TRUE;
-        diag_log("QUIZ_HOOK installed code=0x%08X trampoline=0x%08X",
-            (unsigned int)g_quiz_hook_code, (unsigned int)g_quiz_hook_trampoline);
+        diag_log("QUIZ_HOOK enabled target=0x%08X code=0x%08X trampoline=0x%08X",
+                 (unsigned)(DWORD_PTR)target,
+                 (unsigned)(DWORD_PTR)g_quiz_hook_code,
+                 (unsigned)(DWORD_PTR)g_quiz_hook_trampoline);
+        diag_log("QUIZ_HOOK g_quiz_hook_installed=%d", (int)g_quiz_hook_installed);
         return TRUE;
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        diag_log("QUIZ_HOOK exception");
+
+fail_cleanup:
         if (g_quiz_hook_code) { VirtualFree(g_quiz_hook_code, 0, MEM_RELEASE); g_quiz_hook_code = NULL; }
         if (g_quiz_hook_trampoline) { VirtualFree(g_quiz_hook_trampoline, 0, MEM_RELEASE); g_quiz_hook_trampoline = NULL; }
+        g_quiz_hook_installed = FALSE;
+        diag_log("QUIZ_HOOK g_quiz_hook_installed=%d", (int)g_quiz_hook_installed);
+        return FALSE;
+
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        diag_log("QUIZ_HOOK install FAILED reason=exception code=0x%08X",
+                 (unsigned)GetExceptionCode());
+        if (g_quiz_hook_code) { VirtualFree(g_quiz_hook_code, 0, MEM_RELEASE); g_quiz_hook_code = NULL; }
+        if (g_quiz_hook_trampoline) { VirtualFree(g_quiz_hook_trampoline, 0, MEM_RELEASE); g_quiz_hook_trampoline = NULL; }
+        g_quiz_hook_installed = FALSE;
+        diag_log("QUIZ_HOOK g_quiz_hook_installed=%d", (int)g_quiz_hook_installed);
         return FALSE;
     }
 }
@@ -524,7 +700,8 @@ static int call_trade_sell(DWORD slot_index, DWORD count);
 static int call_trade_buy(DWORD item_no, DWORD count);
 static void call_npc_reply(DWORD reply_index);
 static int call_quiz_fill_and_submit(DWORD answer_val);
-static void call_move_to(float x, float y, float z);
+static int call_move_to(float x, float y, float z);
+static int call_pf_dump(DWORD scene_id);
 
 static int pipe_submit_main_cmd(DWORD cmd, DWORD p1, DWORD p2, DWORD p3,
                                 DWORD timeout_ms, int* result_out);
@@ -540,6 +717,7 @@ static BOOL main_cmd_needs_timer(DWORD cmd) {
     case M2_CMD_QUIZ_SUBMIT:
     case M2_CMD_QUIZ_FILL_AND_SUBMIT:
     case M2_CMD_MOVE_TO:
+    case M2_CMD_PF_DUMP:
         return TRUE;
     default:
         return FALSE;
@@ -675,13 +853,16 @@ static void timer_execute_busy_request(void) {
                      (unsigned long)cmd);
             break;
         case M2_CMD_MOVE_TO: {
+            /* Wire params are DWORD bit patterns; cast to int before /1000 for negative coords. */
             float mx = (float)(int)p1 / 1000.0f;
             float my = (float)(int)p2 / 1000.0f;
             float mz = (float)(int)p3 / 1000.0f;
-            call_move_to(mx, my, mz);
-            ret = 1;
+            ret = call_move_to(mx, my, mz);
             break;
         }
+        case M2_CMD_PF_DUMP:
+            ret = call_pf_dump(p1);
+            break;
         default:
             err = 0x0BADC0DE;
             ret = 0;
@@ -1345,11 +1526,76 @@ static int call_use_item_action(DWORD item_id) {
     }
 }
 
-/* 0x00D96800(pathfind, filename) - thiscall
-   pathfind = [stage + D0]
-   filename = full path to write dump txt */
-/* 0x00D96590(pathfind, FILE*) - thiscall
-   DLL 自己 fopen → call dump → fclose */
+/* 0x00D96800(pathfind, filename) - thiscall — game opens file + writes Portal= lines */
+/* 0x00D96590(pathfind, FILE*) - thiscall — low-level dump to an open FILE* */
+static int pf_dump_file_nonempty(const char* path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    ULONGLONG sz;
+    if (!path || !path[0]) return 0;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return 0;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    sz = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    return (sz > 0) ? 1 : 0;
+}
+
+static int call_pf_dump_via_file(DWORD pathfind, const char* fname) {
+    DWORD func_addr = (DWORD)((BYTE*)g_game_base + PF_DUMP_FUNC_V2);
+    int ret = 0;
+    __try {
+        __asm {
+            lea eax, fname
+            push eax
+            mov ecx, pathfind
+            mov eax, func_addr
+            call eax
+            add esp, 4
+            mov ret, eax
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        diag_log("PF_DUMP V2 EXCEPTION code=0x%08X", (unsigned long)GetExceptionCode());
+        return 0;
+    }
+    if (!pf_dump_file_nonempty(fname)) {
+        diag_log("PF_DUMP V2 empty/missing path=%s ret=%d", fname, ret);
+        return 0;
+    }
+    diag_log("PF_DUMP V2 OK path=%s ret=%d", fname, ret);
+    return 1;
+}
+
+static int call_pf_dump_via_stream(DWORD pathfind, const char* fname) {
+    FILE* fp = NULL;
+    errno_t err;
+    DWORD func_addr;
+    int ret = 0;
+    err = fopen_s(&fp, fname, "w");
+    if (err != 0 || !fp) {
+        diag_log("PF_DUMP V1 fopen_s FAIL err=%d path=%s", err, fname);
+        return 0;
+    }
+    func_addr = (DWORD)((BYTE*)g_game_base + PF_DUMP_FUNC);
+    __try {
+        __asm {
+            mov ecx, pathfind
+            push fp
+            mov eax, func_addr
+            call eax
+            mov ret, eax
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        diag_log("PF_DUMP V1 EXCEPTION code=0x%08X", (unsigned long)GetExceptionCode());
+        ret = 0;
+    }
+    fflush(fp);
+    fclose(fp);
+    if (!pf_dump_file_nonempty(fname)) {
+        diag_log("PF_DUMP V1 empty path=%s ret=%d", fname, ret);
+        return 0;
+    }
+    diag_log("PF_DUMP V1 OK path=%s ret=%d", fname, ret);
+    return 1;
+}
+
 static int call_pf_dump(DWORD scene_id) {
     if (!g_game_base) { diag_log("PF_DUMP no base"); return 0; }
     __try {
@@ -1359,30 +1605,15 @@ static int call_pf_dump(DWORD scene_id) {
         if (!pathfind) { diag_log("PF_DUMP no pathfind"); return 0; }
 
         char fname[MAX_PATH];
-        char leaf[64];
-        sprintf_s(leaf, sizeof(leaf), "pf_dump_scene%u.txt", (unsigned int)scene_id);
+        char leaf[96];
+        sprintf_s(leaf, sizeof(leaf), "pf_dump_scene%u_%lu_%lu.txt",
+                  (unsigned int)scene_id, (unsigned long)g_pid, (unsigned long)GetTickCount());
         m2_temp_file_path(leaf, fname, sizeof(fname));
 
-        FILE* fp = NULL;
-        errno_t err = fopen_s(&fp, fname, "w");
-        if (err != 0 || !fp) {
-            diag_log("PF_DUMP fopen_s FAIL err=%d", err);
-            return 0;
-        }
-
-        DWORD func_addr = (DWORD)((BYTE*)g_game_base + PF_DUMP_FUNC);
-        int ret = 0;
-        __asm {
-            mov ecx, pathfind
-            push fp
-            mov eax, func_addr
-            call eax
-            mov ret, eax
-        }
-        fclose(fp);
-        diag_log("PF_DUMP scene=%u path=%s ret=%d OK",
-            (unsigned int)scene_id, fname, ret);
-        return 1;
+        if (call_pf_dump_via_file(pathfind, fname))
+            return 1;
+        diag_log("PF_DUMP V2 failed, trying V1 FILE*");
+        return call_pf_dump_via_stream(pathfind, fname);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         diag_log("PF_DUMP EXCEPTION scene=%u", (unsigned int)scene_id);
         return 0;
@@ -1435,8 +1666,87 @@ static void call_read_fingerprint(char* out_a4, char* out_504) {
     }
 }
 
-static void call_move_to(float x, float y, float z) {
-    diag_log("MOVE_TO x=%.0f y=%.0f z=%.0f (stub)", x, y, z);
+/* TCtCreature::SetPathfindDest — same as ground click (sub_701140 → sub_672420). */
+static BOOL resolve_player_actor_unit(DWORD* out_unit) {
+    DWORD stage;
+    DWORD player_system;
+    DWORD player_obj;
+    if (!out_unit || !g_game_base) return FALSE;
+    *out_unit = 0;
+    stage = m2_read_ptr((BYTE*)g_game_base + OFFSET_STAGE_STATIC);
+    if (!stage) return FALSE;
+    player_system = m2_read_ptr((BYTE*)(stage + OFFSET_STAGE_PLAYER_SYSTEM));
+    if (!player_system) return FALSE;
+    player_obj = m2_read_ptr((BYTE*)(player_system + OFFSET_PLAYER_OBJ));
+    if (!player_obj) return FALSE;
+    *out_unit = player_obj + OFFSET_PLAYER_ACTOR_UNIT;
+    return TRUE;
+}
+
+static int call_move_to(float x, float y, float z) {
+    DWORD unit = 0;
+    float xyz[3];
+    DWORD func_addr;
+    int call_ret = 0;
+    DWORD pf832 = 0;
+    DWORD pf904 = 0;
+    const float aux = 0.0f;
+    const int mode = 0;
+    float aux_bits;
+
+    if (!g_game_base) {
+        diag_log("MOVE_TO no game_base");
+        return 0;
+    }
+    if (!resolve_player_actor_unit(&unit)) {
+        diag_log("MOVE_TO no player actor unit");
+        return 0;
+    }
+
+    xyz[0] = x;
+    xyz[1] = y;
+    xyz[2] = z;
+    if (xyz[2] == 0.0f) {
+        float cz = m2_read_float((BYTE*)(unit + OFFSET_PLAYER_UNIT_Z));
+        if (cz != 0.0f) xyz[2] = cz;
+    }
+
+    pf832 = m2_read_u32((BYTE*)(unit + 832));
+    pf904 = m2_read_ptr((BYTE*)(unit + 904));
+    func_addr = (DWORD)((BYTE*)g_game_base + SET_PATHFIND_DEST_RVA);
+    aux_bits = aux;
+    diag_log("MOVE_TO func=0x%08X (base+0x%08X) expected_va~0x00672420",
+             (unsigned)func_addr, (unsigned)SET_PATHFIND_DEST_RVA);
+
+    if (pf832 != 1 || pf904 == 0) {
+        diag_log("MOVE_TO precond pf832=%lu (want 1) pf904=0x%08X (want nonzero)",
+                 (unsigned long)pf832, (unsigned int)pf904);
+    }
+
+    __try {
+        /* __thiscall SetPathfindDest(this, float* xyz, float aux, int mode)
+         * Stack args pushed right-to-left: mode, aux, xyz. */
+        __asm {
+            mov ecx, unit
+            push mode
+            push dword ptr aux_bits
+            lea eax, xyz
+            push eax
+            mov eax, func_addr
+            call eax
+            mov call_ret, eax
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        diag_log("MOVE_TO exception code=0x%08lX unit=0x%08X pf832=%lu pf904=0x%08X",
+                 (unsigned long)GetExceptionCode(), (unsigned int)unit,
+                 (unsigned long)pf832, (unsigned int)pf904);
+        return 0;
+    }
+
+    diag_log("MOVE_TO unit=0x%08X pf832=%lu pf904=0x%08X dest=(%.1f,%.1f,%.1f) aux=%.1f mode=%d call_ret=%d",
+             (unsigned int)unit, (unsigned long)pf832, (unsigned int)pf904,
+             xyz[0], xyz[1], xyz[2], aux, mode, call_ret);
+    return 1;
 }
 
 /* ================================================================
@@ -1794,6 +2104,7 @@ static void handle_client(HANDLE pipe) {
             memset(&qrsp, 0, sizeof(qrsp));
             qrsp.magic = M2_PIPE_MAGIC;
             qrsp.call_count = g_call_count;
+            qrsp.hook_installed = g_quiz_hook_installed ? 1u : 0u;
             DWORD active = 0, cd = 0, retry = 0;
             if (read_quiz_state(&active, &cd, &retry)) {
                 qrsp.status = active ? M2_STATUS_OK : M2_STATUS_NO_QUIZ;
@@ -1805,6 +2116,11 @@ static void handle_client(HANDLE pipe) {
                     qrsp.a3 = g_quiz_a3;
                     qrsp.op = g_quiz_op;
                     qrsp.anti_ptr = g_quiz_anti ? g_quiz_anti : resolve_anti_ptr();
+                    if ((qrsp.a2 == 0 || qrsp.op == 0) && g_quiz_hook_installed) {
+                        diag_log("QUIZ_STATE active operands=0/%lu/%lu hook=1 new=%d cd=%lu",
+                                 (unsigned long)qrsp.a3, (unsigned long)qrsp.op,
+                                 (int)g_quiz_new, (unsigned long)cd);
+                    }
                 } else {
                     qrsp.a2 = 0;
                     qrsp.a3 = 0;
@@ -1820,31 +2136,53 @@ static void handle_client(HANDLE pipe) {
         }
 
         case M2_CMD_READ_QUIZ_CAPTURE: {
-            /* Only deliver hook operands once per fire (g_quiz_new); never replay stale a2. */
+            /* One-shot g_quiz_new; operands stay until quiz inactive (read_quiz_state clears). */
             M2QuizCaptureResponse qcrsp;
             memset(&qcrsp, 0, sizeof(qcrsp));
             qcrsp.magic = M2_PIPE_MAGIC;
             qcrsp.call_count = g_call_count;
+            qcrsp.hook_installed = g_quiz_hook_installed ? 1u : 0u;
             DWORD active = 0, cd = 0, retry = 0;
             read_quiz_state(&active, &cd, &retry);
-            if (g_quiz_new && active && cd > 0) {
-                qcrsp.status = M2_STATUS_OK;
-                qcrsp.a2 = g_quiz_a2;
-                qcrsp.a3 = g_quiz_a3;
-                qcrsp.op = g_quiz_op;
-                diag_log("READ_QUIZ_CAPTURE OK a2=%lu a3=%lu op=%lu cd=%lu",
-                         (unsigned long)g_quiz_a2, (unsigned long)g_quiz_a3,
-                         (unsigned long)g_quiz_op, (unsigned long)cd);
-            } else {
+            qcrsp.a2 = g_quiz_a2;
+            qcrsp.a3 = g_quiz_a3;
+            qcrsp.op = g_quiz_op;
+            if (!g_quiz_hook_installed) {
                 qcrsp.status = M2_STATUS_NO_QUIZ;
-                diag_log("READ_QUIZ_CAPTURE NO_QUIZ new=%d active=%lu cd=%lu",
-                         (int)g_quiz_new, (unsigned long)active, (unsigned long)cd);
+                qcrsp.diag_reason = M2_QUIZ_CAP_NO_HOOK;
+                diag_log("READ_QUIZ_CAPTURE NO_HOOK active=%lu cd=%lu",
+                         (unsigned long)active, (unsigned long)cd);
+            } else if (!active || cd == 0) {
+                qcrsp.status = M2_STATUS_NO_QUIZ;
+                qcrsp.diag_reason = M2_QUIZ_CAP_INACTIVE;
+            } else if (!g_quiz_new) {
+                qcrsp.status = M2_STATUS_NO_QUIZ;
+                qcrsp.diag_reason = M2_QUIZ_CAP_NO_NEW;
+                if (qcrsp.a2 > 0 && qcrsp.op > 0) {
+                    diag_log("READ_QUIZ_CAPTURE NO_NEW (operands retained) a2=%lu a3=%lu op=%lu",
+                             (unsigned long)qcrsp.a2, (unsigned long)qcrsp.a3,
+                             (unsigned long)qcrsp.op);
+                } else {
+                    diag_log("READ_QUIZ_CAPTURE NO_NEW hook not fired yet cd=%lu",
+                             (unsigned long)cd);
+                }
+            } else if (qcrsp.a2 == 0 || qcrsp.op == 0) {
+                qcrsp.status = M2_STATUS_NO_QUIZ;
+                qcrsp.diag_reason = M2_QUIZ_CAP_ZERO_OPS;
+                g_quiz_new = FALSE;
+                diag_log("READ_QUIZ_CAPTURE ZERO_OPS new=1 a2=%lu op=%lu cd=%lu",
+                         (unsigned long)qcrsp.a2, (unsigned long)qcrsp.op,
+                         (unsigned long)cd);
+            } else {
+                qcrsp.status = M2_STATUS_OK;
+                qcrsp.diag_reason = M2_QUIZ_CAP_OK;
+                g_quiz_new = FALSE;
+                diag_log("READ_QUIZ_CAPTURE OK a2=%lu a3=%lu op=%lu cd=%lu",
+                         (unsigned long)qcrsp.a2, (unsigned long)qcrsp.a3,
+                         (unsigned long)qcrsp.op, (unsigned long)cd);
             }
-            g_quiz_new = FALSE;
-            g_quiz_a2 = 0;
-            g_quiz_a3 = 0;
-            g_quiz_op = 0;
             if (!active || cd == 0) {
+                g_quiz_new = FALSE;
                 g_quiz_anti = 0;
             }
             pipe_write_all(pipe, &qcrsp, sizeof(qcrsp));
@@ -2041,12 +2379,18 @@ static void handle_client(HANDLE pipe) {
 
         case M2_CMD_PF_DUMP: {
             M2Response rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            int result = 0;
+            int st = pipe_submit_main_cmd(
+                M2_CMD_PF_DUMP,
+                (DWORD)req.param1, 0, 0,
+                M2_MAIN_CMD_DEFAULT_TIMEOUT_MS, &result);
             rsp.magic = M2_PIPE_MAGIC;
             rsp.call_count = g_call_count;
-            call_pf_dump(req.param1);
-            rsp.status = M2_STATUS_OK;
-            rsp.result = 1;
-            diag_log("CMD_PF_DUMP scene=%lu done", (unsigned long)req.param1);
+            rsp.status = st;
+            rsp.result = (DWORD)result;
+            diag_log("CMD_PF_DUMP scene=%lu st=%d ret=%d (main thread)",
+                     (unsigned long)req.param1, st, result);
             pipe_write_all(pipe, &rsp, M2_RSP_SIZE);
             break;
         }
@@ -2219,8 +2563,18 @@ static unsigned __stdcall delayed_start_thread(void* param) {
     (void)param;
     Sleep(500);  /* 等待 DllMain 完全返回，释放 loader lock */
     M2_StartPipeServer(g_pid);
-    /* Quiz hook disabled for stability; answer path stays UI/text-side. */
-    diag_log("QUIZ_HOOK disabled");
+    {
+        int i;
+        BOOL hooked = FALSE;
+        for (i = 0; i < 5 && !hooked; i++) {
+            if (i > 0) Sleep(200);
+            hooked = install_quiz_hook();
+        }
+        if (!hooked) {
+            diag_log("QUIZ_HOOK install FAILED reason=exhausted_retries base=0x%08X",
+                     (unsigned)(DWORD_PTR)g_game_base);
+        }
+    }
     return 0;
 }
 

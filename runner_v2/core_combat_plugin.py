@@ -21,11 +21,12 @@ from .pickup_helper import PickupHelper
 
 
 class CoreCombatEngine:
-    def __init__(self, cfg: dict, mem: Any, log: Callable[[str], None], writer=None):
+    def __init__(self, cfg: dict, mem: Any, log: Callable[[str], None], writer=None, bus=None):
         self.cfg = cfg
         self.mem = mem
         self.log = log
         self.writer = writer
+        self.bus = bus
         self.running = False
         self.state = "IDLE"
         self.target = None
@@ -150,6 +151,28 @@ class CoreCombatEngine:
         self.log(format_attack_startup_log(self.cfg))
         self.log(f"[V2_CORE] gateway={gw_class}")
 
+    def _publish_monster_killed(self, ki) -> None:
+        bus = getattr(self, "bus", None)
+        if bus is None:
+            return
+        try:
+            from .event_bus import MonsterKilledEvent
+
+            bus.publish_monster_killed(
+                MonsterKilledEvent(
+                    monster_id=int(ki.monster_id),
+                    x=float(ki.x),
+                    y=float(ki.y),
+                    timestamp=float(ki.timestamp),
+                    target_name=str(ki.target_name or ""),
+                    death_reason=str(ki.death_reason or ""),
+                )
+            )
+        except Exception as exc:
+            from .log_util import log_exception
+
+            log_exception(self.log, "[V2_CORE] publish_monster_killed", exc)
+
     def _record_pickup(self) -> None:
         self.stats["pickups"] = int(self.stats.get("pickups", 0)) + 1
 
@@ -259,7 +282,14 @@ class CoreCombatEngine:
                     f"detail={detail}{suffix}"
                 )
 
-        if (
+        if res.kill_info is not None:
+            ki = res.kill_info
+            self.stats["kills"] += 1
+            self.log(
+                f"[V2_CORE] kill 0x{int(ki.monster_id):08X} reason={ki.death_reason or res.blocked_reason}"
+            )
+            self._publish_monster_killed(ki)
+        elif (
             res.blocked_reason
             in (
                 "target_cleared",

@@ -150,6 +150,21 @@ class AttackCall:
     ARG_NAMES = ("target_id", "skill_id", "flag")
 
 
+class RouteCall:
+    """
+    Walk / pathfind — TCtCreature::SetPathfindDest (R-014B).
+
+    IDA: sub_672420 @ VA 0x00672420 (base 0x00400000) -> RVA 0x00272420 (thiscall).
+    Ground click (sub_701140): ECX = player_obj + ACTOR_UNIT, mode=0, aux=0.
+    """
+
+    SET_PATHFIND_DEST_RVA = 0x00272420
+    MODE_CLICK_GROUND = 0
+    MODE_INIT_PATHFIND = 1
+    CONVENTION = "thiscall"
+    ECX_ACTOR_UNIT = "player_obj + PlayerLayout.ACTOR_UNIT (+0x10D88)"
+
+
 class GroundPickupCall:
     """
     Ground pickup — ItemSystem_TakeGroundItem (MEMORY_MAP / CE).

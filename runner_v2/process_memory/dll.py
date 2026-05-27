@@ -129,28 +129,60 @@ class ProcessMemoryDLL:
             self._log_dll_file_info(dll_path, attack_path=attack_path)
 
             if is_dll_injected(self.pid):
-                self.log(
-                    f"[V2_DLL] TEST_INVALID WARN already_injected pid={self.pid} — "
-                    f"in-process DLL may not match disk file={dll_path.name}; "
-                    f"exit game_m2.exe, rebuild if needed, restart game and Runner "
-                    f"(disk DLL replace does not update loaded module)"
-                )
                 timeout_ms = int(self.cfg.get("dll_attack_pipe_timeout_ms", 2000))
                 scan_to = int(self.cfg.get("pipe_scan_monsters_timeout_ms", 2000))
                 client = M2PipeClient(self.pid, self.log, timeout_ms, scan_timeout_ms=scan_to)
                 rsp = client.ping() if client else None
-                if rsp and rsp.ok:
+                if not rsp or not rsp.ok:
+                    try:
+                        client.close()
+                    except Exception as exc:
+                        log_exception(self.log, "[V2_DLL] client.close", exc)
+                    self.log(
+                        f"[V2_DLL] TEST_INVALID WARN already_injected pid={self.pid} — "
+                        f"pipe ping failed; exit game and reinject"
+                    )
+                    self.pipe_client = None
+                    self.dll_injected = False
+                    return False
+
+                info = None
+                try:
+                    info = client.build_info()
+                except Exception as exc:
+                    log_exception(self.log, "[V2_DLL] build_info", exc)
+
+                from ..core.attack_profile import mainline_dll_route_ok, resolve_attack_path
+                from ..core.dll_ops import verify_pipe_build_matches_disk
+
+                route_ok = mainline_dll_route_ok(getattr(info, "route", None) if info else None)
+                if resolve_attack_path(self.cfg) != "timer_wrapper_0522":
+                    route_ok = True
+
+                ok_match, reason = verify_pipe_build_matches_disk(
+                    info, dll_path, route_ok=route_ok
+                )
+                if ok_match and info:
                     self.pipe_client = client
                     self.dll_injected = True
                     self._dll_config_pending = True
-                    self.log(f"[V2_DLL] pipe connected call_count={rsp.call_count}")
-                    self._log_dll_build_info()
+                    self.log(
+                        f"[V2_DLL] attached existing dll "
+                        f"build={info.build_date} {info.build_time} "
+                        f"route={info.route or '?'} verified"
+                    )
+                    self._apply_dll_route_check(info.route, build_ok=True)
                     return True
+
                 try:
                     client.close()
                 except Exception as exc:
                     log_exception(self.log, "[V2_DLL] client.close", exc)
-                self.log("[V2_DLL] pipe ping failed (already injected)")
+                self.log(
+                    f"[V2_DLL] TEST_INVALID WARN already_injected pid={self.pid} — "
+                    f"reason={reason}; in-process DLL may not match disk file={dll_path.name}; "
+                    f"exit game_m2.exe, rebuild if needed, restart game and Runner"
+                )
                 self.pipe_client = None
                 self.dll_injected = False
                 return False
@@ -384,6 +416,15 @@ class ProcessMemoryDLL:
     def read_fingerprint(self):
         """读取 PathFind 地图指纹"""
         return self._pipe_call(lambda: self.pipe_client.read_fingerprint(), None)
+
+    def pf_dump(self, scene_id: int) -> bool:
+        """导出当前 PathFind 门户列表到 %TEMP%（需游戏内已加载该图）"""
+        return bool(
+            self._pipe_call(
+                lambda: self.pipe_client.pf_dump(int(scene_id)),
+                False,
+            )
+        )
 
     def move_to(self, x: float, y: float, z: float = 0) -> bool:
         """移动角色到指定世界坐标"""

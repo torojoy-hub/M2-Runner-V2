@@ -126,7 +126,14 @@ typedef struct {
     char  name[M2_MONSTER_NAME_LEN];
 } M2MonsterData;
 
-/* 答题 Hook 捕获响应 (20 bytes) */
+/* READ_QUIZ_CAPTURE diag_reason */
+#define M2_QUIZ_CAP_OK           0
+#define M2_QUIZ_CAP_NO_HOOK      1
+#define M2_QUIZ_CAP_NO_NEW       2
+#define M2_QUIZ_CAP_INACTIVE     3
+#define M2_QUIZ_CAP_ZERO_OPS     4
+
+/* 答题 Hook 捕获响应 (32 bytes) */
 typedef struct {
     DWORD magic;
     DWORD status;
@@ -134,6 +141,8 @@ typedef struct {
     DWORD a3;
     DWORD op;
     DWORD call_count;
+    DWORD hook_installed;
+    DWORD diag_reason;
 } M2QuizCaptureResponse;
 
 /* READ_FINGERPRINT 响应 */
@@ -193,7 +202,7 @@ typedef struct {
     DWORD quiz_answer;
 } M2SharedMem;
 
-/* QUIZ_STATE 响应 (40 bytes) */
+/* QUIZ_STATE 响应 (44 bytes) */
 typedef struct {
     DWORD magic;
     DWORD status;
@@ -205,6 +214,7 @@ typedef struct {
     DWORD a3;
     DWORD op;
     DWORD anti_ptr;      /* anti 对象指针 (stage->gameui+478) */
+    DWORD hook_installed;
 } M2QuizResponse;
 
 /* 地上物品数据 (24 bytes) */

@@ -15,6 +15,9 @@ from .memory import ProcessMemory
 from .memory_radar import MemoryRadar
 from .pipe_writer import PipeWriter
 from .manager import ServiceManager
+from .quiz_runtime_tracker import QuizRuntimeTracker
+from .quiz_ui import build_quiz_panels, refresh_quiz_panels
+from .route_portal_ui import build_route_portal_tab
 from .services.combat_service import CombatService
 from .services.potion_service import PotionService
 from .services.quiz_service import QuizService
@@ -77,6 +80,11 @@ class RunnerV2App:
         self.session = None
         self.worker: threading.Thread | None = None
         self.stop_event = threading.Event()
+        self.quiz_tracker = QuizRuntimeTracker(
+            jsonl_path=ROOT / "logs" / "quiz_history.jsonl",
+            log_fn=lambda msg: self.logger.info(msg) if self.logger else None,
+        )
+        self._quiz_ui_last_rev: tuple[int, float] = (0, 0.0)
         self._build_ui()
         self.root.after(100, self._drain_logs)
 
@@ -136,7 +144,9 @@ class RunnerV2App:
         self._build_pickup_tab(nb)
         self._build_supply_tab(nb)
         self._build_quiz_tab(nb)
+        self._build_route_tab(nb)
         self._build_dashboard_tab(nb)
+        self._route_dump_busy = False
 
     def _setup_style(self):
         s = ttk.Style()
@@ -444,29 +454,12 @@ class RunnerV2App:
     def _build_quiz_tab(self, nb):
         tab = ttk.Frame(nb, padding=8)
         nb.add(tab, text="  答题  ")
-        tab.columnconfigure(1, weight=1)
-        r = 0
-        ttk.Label(tab, text="\u25B8 答题检测 \u2705", style="Section.TLabel").grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        r += 1
-        ttk.Label(tab, text="检测方式:").grid(row=r, column=0, sticky="w", padx=(0, 4))
-        ttk.Label(tab, text="DLL内存 (anti+38C) + libmem Hook (007498F0)").grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Label(tab, text="答题方式:").grid(row=r, column=0, sticky="w", padx=(0, 4))
-        ttk.Label(tab, text="libmem Hook → 直接计算答案 → PostMessage输入", foreground="#006400").grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Label(tab, text=f"答案规则: 1=加法 2=减法 3=连接 4=取位数", foreground="#888").grid(
-            row=r, column=0, columnspan=3, sticky="w", padx=4)
-        r += 1
-        ttk.Separator(tab, orient="horizontal").grid(row=r, column=0, columnspan=3, sticky="ew", pady=8)
-        r += 1
-        ttk.Label(tab, text="\u25B8 开发中", style="Section.TLabel").grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        r += 1
-        for t in ["答题历史记录", "答题统计追踪", "答题超时自动恢复"]:
-            ttk.Label(tab, text=f"  \u23F3 {t}", foreground="#aaa").grid(
-                row=r, column=0, columnspan=3, sticky="w")
-            r += 1
+        build_quiz_panels(tab, self)
+
+    def _build_route_tab(self, nb):
+        tab = ttk.Frame(nb, padding=8)
+        nb.add(tab, text="  地图/门  ")
+        build_route_portal_tab(tab, self)
 
     def _build_dashboard_tab(self, nb):
         tab = ttk.Frame(nb, padding=8)
@@ -618,6 +611,7 @@ class RunnerV2App:
                 f"杀:{s.get('kills', 0)} 切:{s.get('switches', 0)} "
                 f"目标:{int(s.get('current_target', 0) or 0):08X} 状态:{self.combat.state}"
             )
+        refresh_quiz_panels(self)
         self.root.after(100, self._drain_logs)
 
     def scan_window(self):
@@ -715,7 +709,9 @@ class RunnerV2App:
         self.radar = MemoryRadar(self.cfg, self.mem, self.log, writer=self.writer)
         if bool(self.cfg.get("radar_background_enabled", True)):
             self.radar.start_background()
-        self.combat = CoreCombatEngine(self.cfg, self.mem, self.log, writer=self.writer)
+        self.combat = CoreCombatEngine(
+            self.cfg, self.mem, self.log, writer=self.writer, bus=self.bus
+        )
         self.combat.start()
         self.bus.set_runner_state(RunnerState.RUNNING, "combat_started")
         self.manager = ServiceManager(
@@ -745,9 +741,16 @@ class RunnerV2App:
                 mem=self.mem,
                 writer=self.writer,
                 log=self.log,
+                tracker=self.quiz_tracker,
             ),
             PotionService(cfg_getter=lambda: self.cfg, mem=self.mem, writer=self.writer, log=self.log),
-            PickupService(cfg=self.cfg, combat=self.combat, bus=self.bus, writer=self.writer, log=self.log),
+            PickupService(
+                cfg=self.cfg,
+                combat=self.combat,
+                bus=self.bus,
+                writer=self.writer,
+                log=self.log,
+            ),
             SkillService(),
             self._supply_service,
             CombatService(combat=self.combat, bus=self.bus, pause_tokens=self.manager.pause_tokens),

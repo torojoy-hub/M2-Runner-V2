@@ -32,6 +32,7 @@ m2_attack_dll/*.pdb
 
 # User data (keep dir structure, don't overwrite user config)
 configs/runner_v2_config.json
+configs/accounts.yaml
 
 # Release build
 release_build/

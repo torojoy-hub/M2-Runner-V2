@@ -1,6 +1,6 @@
 # R-012 · ChatService Memory Contract
 
-**Status:** `PARTIAL` — **CE RT 2026-05-26**：自己发队伍聊天走 **UI 加行**（`+0x3231A0`），**不走** `OnChatMsg`；收别人/服务器包仍待测  
+**Status:** `PARTIAL` — **CE RT**：自发/收队友 **队伍** 消息均走 **`+0x3231A0` UI 加行**；`OnChatMsg` **自发+队友均为 0 命中**  
 **Date:** 2026-05-26 · RT update same day (PID **19432**)  
 **Scope:** 逆向资料 only — **不改** Python runtime、DLL、hook；**不调用**发送函数做破坏性测试  
 **Consumer:** 脚本 `listen_chat` / `send_chat`（`runner_v2/script/commands.py`）  
@@ -34,7 +34,7 @@
 | 频道枚举 | **PARTIAL** | 运行时 `ChatMsg+0x14` 仅见 `1`/`2`；UI 有 General/Group/Guild **NEED_CE** 对齐 |
 | 历史残留 | **UNKNOWN** | **NEED_CE** |
 | 切图 / 重登清空 | **UNKNOWN** | **NEED_CE** |
-| 接收处理函数 | **PARTIAL** | `OnChatMsg` @ `+0x8130C0` static **READY**；**自己发队伍 0 命中** → 不能作为 `listen_chat` 唯一入口 |
+| 接收处理函数 | **NOT_READY** (RT) | `OnChatMsg` @ `+0x8130C0` static 有；**自发+队友队伍 0 命中** → `listen_chat` **改盯** `+0x3231A0` |
 | UI 显示加行 | **READY** (RT) | `sub_7231A0` @ `+0x3231A0` — 发 1 条命中 **4 次**（多行/折行） |
 | 发送函数 | **NEED_IDA** | 网络 `MsgCliSendTalkToRgn`；UI `GUiIMEEdit` + 提交 **NEED_CE** |
 | 自己 vs 他人 | **PARTIAL** | `ChatMsg+0x28` → `player_obj`；本地 id `player_obj+0x11C` **READY** |
@@ -326,7 +326,9 @@ ChatSnapshot:
 
 ---
 
-## 15. CE 实机记录（PID 19432，队伍频道，用户自发自显）
+## 15. CE 实机记录
+
+### 15.1 自发（PID 19432，队伍频道，用户自发自显）
 
 **操作：** 用户确认可见 `祭祀,跟我来[-3717,3320]`，队伍频道，角色在图。  
 **调试：** CE Windows 原生调试器 + 硬件执行断点。  
@@ -345,11 +347,24 @@ int __thiscall append_line(char *this /*GUiMessageBoardEx*/, int a2 /*GUtString?
 // 内部 → sub_41FE80(this, a2, …, a6, a7) 按行写入 message board
 ```
 
-**下一 CE（待做）：**
+### 15.2 队友发（PID **39568**，你收，队伍频道）
 
-1. ~~`+0x3231A0` 读 `[ESP+8]`~~ → **已做**：真实串在 caller 栈 `GUtString`（如 `0x291B684A`），`[ESP+4]`=行号。  
-2. 让 **队友/队长** 发一句 → 测 `OnChatMsg` + `ChatMsg+0x18`。  
-3. 内存裸搜中文：**仍 0**；RPM 应读 `GUtString+8` → `len` 字节 Big5。
+| 断点 | 命中 | 结论 |
+|------|------|------|
+| `OnChatMsg` `+8130C0` | **0** | 收队友队伍消息 **仍不经过** `OnChatMsg` |
+| `+3231A0` UI 加行 | **2** | **收包显示仍走 UI**；`ECX≈0x1629A60A`（消息板 this） |
+
+**主串（`stack[12]` → `GUtString` @ `0x17320ACA`）：**
+
+| 字段 | 值 |
+|------|-----|
+| len | **46** |
+| data | `0x25B08052` |
+| 编码 | **Big5** 整行（含频道/昵称前缀 + 正文，非裸 UTF-16） |
+
+**对 `listen_chat`：** 祭祀/队长监听应 hook **`game_m2.exe+3231A0`**，在栈上找 `GUtString`（`len` 1–128，`data` 可读），再 Big5→UTF-8 + regex；**不要** 只等 `OnChatMsg`。
+
+**待查（IDA）：** 谁在网络层构造 `ChatMsg`；`OnChatMsg` 是否 `*(this+70)==0` 整段跳过，或队伍走 `sub_875F90`→`7231A0` 旁路。
 
 ---
 
@@ -361,3 +376,4 @@ int __thiscall append_line(char *this /*GUiMessageBoardEx*/, int a2 /*GUtString?
 | 2026-05-26 | CE RT：自发队伍 → `+0x3231A0` ×4；`OnChatMsg` 未命中；明文扫描失败 |
 | 2026-05-26 | CE RT2：`r012_addmsg2` ×1；`GUtString` @ `291B684A` len=38 data=`290847FA` Big5；`[ESP+4]=1` 为行号 |
 | 2026-05-26 | CE RT3：len=34 含 ASCII `[-3717,3320]`；`OnChatMsg` 仍 0 |
+| 2026-05-26 | CE RT4 队友发（pid=39568）：`+3231A0`×2；`OnChatMsg`×0；GUt@17320ACA len=46 Big5 整行 |
