@@ -357,10 +357,60 @@ class ProcessMemoryScan:
         level = self.read_u32(obj + self.parse_hex(self.cfg.get("monster_level_offset", "A00"))) or 0
         return MonsterRow(obj=obj, x=x, y=y, z=z, hp=int(hp), max_hp=int(max_hp), level=int(level), seen_at=time.time())
 
-    def is_dead(self, obj: int) -> bool:
+    def _is_dead_raw(self, obj: int) -> bool:
+        """Instant OR on obj+0x00 / obj+0x28 death signatures (may flash while alive)."""
         v00 = self.read_i32(obj)
         v28 = self.read_i32(obj + 0x28)
-        return v00 == int(self.cfg.get("monster_dead_00", 16486288)) or v28 == int(self.cfg.get("monster_dead_28", 16424276))
+        dead00 = int(self.cfg.get("monster_dead_00", 16486288))
+        dead28 = int(self.cfg.get("monster_dead_28", 16424276))
+        return v00 == dead00 or v28 == dead28
+
+    def _dead_confirm_reads_needed(self) -> int:
+        return max(1, int(self.cfg.get("monster_dead_confirm_reads", 3)))
+
+    def _dead_confirm_sec_needed(self) -> float:
+        return max(0.0, float(self.cfg.get("memory_death_confirm_sec", 0.45)))
+
+    def _prune_dead_confirm_state(self, keep_obj: int | None = None) -> None:
+        if len(self._dead_confirm_state) <= 128:
+            return
+        now = time.time()
+        stale = [k for k, v in self._dead_confirm_state.items() if now - float(v.get("last_at", 0)) > 30.0]
+        for k in stale:
+            if keep_obj is not None and int(k) == int(keep_obj):
+                continue
+            self._dead_confirm_state.pop(k, None)
+
+    def is_dead(self, obj: int) -> bool:
+        """Debounced death: raw signature must hold for N reads and min duration."""
+        obj_key = int(obj) & 0xFFFFFFFF
+        if not obj_key:
+            return False
+        raw = bool(self._is_dead_raw(obj_key))
+        if not raw:
+            self._dead_confirm_state.pop(obj_key, None)
+            return False
+
+        now = time.time()
+        ent = self._dead_confirm_state.get(obj_key)
+        if ent is None:
+            ent = {"streak": 1, "first_at": now, "last_at": now}
+            self._dead_confirm_state[obj_key] = ent
+        else:
+            ent["streak"] = int(ent.get("streak", 0)) + 1
+            ent["last_at"] = now
+
+        need_reads = self._dead_confirm_reads_needed()
+        need_sec = self._dead_confirm_sec_needed()
+        streak = int(ent["streak"])
+        elapsed = now - float(ent.get("first_at", now))
+        if streak < need_reads:
+            self._prune_dead_confirm_state(keep_obj=obj_key)
+            return False
+        if need_sec > 0 and elapsed < need_sec:
+            self._prune_dead_confirm_state(keep_obj=obj_key)
+            return False
+        return True
 
     def is_alive_row(self, row: MonsterRow) -> bool:
         from ..core.monster_liveness import row_alive

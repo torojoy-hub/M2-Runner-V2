@@ -12,7 +12,7 @@ from typing import Any
 from .contracts.gateways import AttackGateway, MemoryReader
 from .contracts.types import AttackProof, AttackResult
 from .offsets import AttackCall, GAME_MODULE
-from .pipe_attack import PipeAttackModeState, perform_pipe_attack
+from .pipe_attack import perform_pipe_attack
 from ..log_util import log_exception
 from .stage import read_stage
 
@@ -40,7 +40,6 @@ class RpmAttackGateway:
         self._mem = mem
         self._prefer_pipe = bool(prefer_pipe)
         self._timeout_ms = int(timeout_ms)
-        self._pipe_mode = PipeAttackModeState()
         self._log = log
         self._warned_bypass = False
 
@@ -79,7 +78,7 @@ class RpmAttackGateway:
                     tid,
                     int(skill_id),
                     int(flag),
-                    mode_state=self._pipe_mode,
+                    cfg=getattr(self._mem, "cfg", {}) or {},
                 )
 
         return self._attack_via_thiscall(stage.action, tid, int(skill_id), int(flag))
@@ -119,7 +118,7 @@ class RpmAttackGateway:
 
 
 class SyncWriterAttackGateway:
-    """Bus V2 — 在 PipeWriter 线程同步执行 attack_direct，返回真实管道结果。"""
+    """Bus V2 — PipeWriter 同步 M2_CMD_ATTACK -> pipe-thread sub_6538B0。"""
 
     def __init__(self, mem: MemoryReader, writer: Any):
         self._mem = mem
@@ -139,12 +138,36 @@ class SyncWriterAttackGateway:
             )
 
         if self._writer is not None and self._writer.gateway is not None:
+            if getattr(self._mem, "dll_route_ok", None) is False:
+                return AttackResult(
+                    ok=False,
+                    detail="dll_route_mismatch",
+                    proof=AttackProof.TARGET_LOCK_ONLY,
+                )
             gw = self._writer.gateway
-            timeout = float(getattr(self._mem, "cfg", {}).get("combat_attack_pipe_timeout_sec", 2.5))
-            res = self._writer.run_pipe(
-                lambda: gw.attack_direct(tid, int(skill_id), int(flag)),
-                timeout=timeout,
-            )
+            cfg = getattr(self._mem, "cfg", {}) or {}
+            timeout = float(cfg.get("combat_attack_pipe_timeout_sec", 2.5))
+            client = gw._client()
+            if not client:
+                return AttackResult(
+                    ok=False,
+                    detail="no_pipe",
+                    proof=AttackProof.TARGET_LOCK_ONLY,
+                )
+            gw.write_current_target(tid)
+
+            def _pipe_attack() -> AttackResult:
+                cfg = getattr(self._mem, "cfg", {}) or {}
+                return perform_pipe_attack(
+                    client,
+                    tid,
+                    int(skill_id),
+                    int(flag),
+                    counters=gw._attack_counters,
+                    cfg=cfg,
+                )
+
+            res = self._writer.run_pipe(_pipe_attack, timeout=timeout)
             if res is None:
                 return AttackResult(
                     ok=False,
@@ -181,7 +204,7 @@ def create_attack_gateway(
     log: Any | None = None,
     **kwargs: Any,
 ) -> AttackGateway:
-    """Runner app always passes writer= (bus_v2). RpmAttackGateway for tools/tests only."""
+    """Create the configured attack gateway."""
     if writer is not None:
         return SyncWriterAttackGateway(mem, writer)
     return RpmAttackGateway(mem, log=log, **kwargs)

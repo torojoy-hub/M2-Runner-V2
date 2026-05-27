@@ -1,27 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-Module 6 — Target selection (pure logic).
+Module 6 - Target selection (pure logic).
 
 Priority tiers (when enabled):
-  P0 — forced attack list (monster_allow_names / force ids), up to P4 range
-  P1 — aggressive monsters within p1_dist (default 300)
-  P2 — any monster within p2_dist (400)
-  P3 — any within p3_dist (800)
-  P4 — any within p4_dist (1200)
+  P0: specified monsters from monster_allow_names / monster_force_attack_ids / boss lists.
+  P1/P1.5/P2/P3/P4/P5: pure distance bands up to 600 world units.
+  Locked targets are kept until death/gone unless a P0 target appears.
 """
 from __future__ import annotations
 
-import csv
 import math
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable
 
 from .contracts.types import MonsterRecord, TargetPick
 
-_ROOT = Path(__file__).resolve().parents[2]
-
-TIER_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4}
+TIER_RANK = {"P0": 0, "P1": 1, "P1.5": 2, "P2": 3, "P3": 4, "P4": 5, "P5": 6}
 
 
 @dataclass(frozen=True)
@@ -31,12 +25,13 @@ class AttackTierPolicy:
     p0_force_names: frozenset[str] = field(default_factory=frozenset)
     p0_force_ids: frozenset[int] = field(default_factory=frozenset)
     block_names: frozenset[str] = field(default_factory=frozenset)
-    aggressive_names: frozenset[str] = field(default_factory=frozenset)
-    p0_max_dist: float = 1200.0
-    p1_aggressive_dist: float = 300.0
-    p2_dist: float = 400.0
-    p3_dist: float = 800.0
-    p4_dist: float = 1200.0
+    p0_max_dist: float = 99999.0
+    p1_dist: float = 100.0
+    p2_dist: float = 300.0
+    p3_dist: float = 400.0
+    p4_dist: float = 500.0
+    p5_dist: float = 600.0
+    p15_dist: float = 200.0
 
 
 @dataclass
@@ -58,51 +53,25 @@ def _norm_name(name: str) -> str:
     return str(name or "").strip().lower()
 
 
-def load_aggressive_names_from_csv(csv_path: Path | str | None) -> frozenset[str]:
-    """Names with ai != 0 in MONSTER_MAP_AGGRESSIVE_TABLE.csv."""
-    if not csv_path:
-        return frozenset()
-    path = Path(csv_path)
-    if not path.is_file():
-        path = _ROOT / str(csv_path)
-    if not path.is_file():
-        return frozenset()
-    names: set[str] = set()
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                ai = str(row.get("ai", "0")).strip()
-                if ai in ("", "0"):
-                    continue
-                name = _norm_name(row.get("name", ""))
-                if name:
-                    names.add(name)
-    except Exception as exc:
-        from ..log_util import log_exception_module
-
-        log_exception_module("[V2_CORE] load_aggressive_csv", exc, key="agg_csv")
-        return frozenset()
-    return frozenset(names)
-
-
 def tier_policy_from_config(cfg: dict) -> AttackTierPolicy:
     allow = cfg.get("monster_allow_names", []) or []
-    block = cfg.get("monster_block_names", []) or []
     force_ids = cfg.get("monster_force_attack_ids", []) or []
-    extra_agg = cfg.get("monster_aggressive_names", []) or []
-    csv_path = cfg.get("monster_aggressive_table_csv", "MONSTER_MAP_AGGRESSIVE_TABLE.csv")
-    aggressive = set(load_aggressive_names_from_csv(csv_path))
-    aggressive.update(_norm_name(n) for n in extra_agg if isinstance(n, str) and n.strip())
+    boss_names = cfg.get("monster_boss_names", []) or []
+    boss_ids = cfg.get("monster_boss_ids", []) or []
+    block = cfg.get("monster_block_names", []) or []
+    p0_names = list(boss_names) + list(allow)
+    p0_ids = list(boss_ids) + list(force_ids)
     return AttackTierPolicy(
-        p0_force_names=frozenset(_norm_name(n) for n in allow if isinstance(n, str) and n.strip()),
-        p0_force_ids=frozenset(int(x) for x in force_ids),
+        p0_force_names=frozenset(_norm_name(n) for n in p0_names if isinstance(n, str) and n.strip()),
+        p0_force_ids=frozenset(int(x) for x in p0_ids),
         block_names=frozenset(_norm_name(n) for n in block if isinstance(n, str) and n.strip()),
-        aggressive_names=frozenset(aggressive),
-        p0_max_dist=float(cfg.get("target_tier_p0_max_dist", cfg.get("target_tier_p4_dist", 1200))),
-        p1_aggressive_dist=float(cfg.get("target_tier_p1_aggressive_dist", 300)),
-        p2_dist=float(cfg.get("target_tier_p2_dist", 400)),
-        p3_dist=float(cfg.get("target_tier_p3_dist", 800)),
-        p4_dist=float(cfg.get("target_tier_p4_dist", 1200)),
+        p0_max_dist=float(cfg.get("target_tier_p0_max_dist", 99999)),
+        p1_dist=float(cfg.get("target_tier_p1_dist", 100)),
+        p15_dist=float(cfg.get("target_tier_p15_dist", 200)),
+        p2_dist=float(cfg.get("target_tier_p2_dist", 300)),
+        p3_dist=float(cfg.get("target_tier_p3_dist", 400)),
+        p4_dist=float(cfg.get("target_tier_p4_dist", 500)),
+        p5_dist=float(cfg.get("target_tier_p5_dist", 600)),
     )
 
 
@@ -172,16 +141,11 @@ def _filter_base(monsters: list[MonsterRecord], policy: TargetingPolicy) -> list
     return out
 
 
-def _is_p0(m: MonsterRecord, tier: AttackTierPolicy) -> bool:
+def _is_boss(m: MonsterRecord, tier: AttackTierPolicy) -> bool:
     if m.monster_id in tier.p0_force_ids:
         return True
     n = _norm_name(m.name)
     return bool(n) and n in tier.p0_force_names
-
-
-def _is_aggressive(m: MonsterRecord, tier: AttackTierPolicy) -> bool:
-    n = _norm_name(m.name)
-    return bool(n) and n in tier.aggressive_names
 
 
 def tier_rank(reason: str) -> int:
@@ -190,17 +154,21 @@ def tier_rank(reason: str) -> int:
 
 def monster_tier_label(m: MonsterRecord, tier: AttackTierPolicy) -> str:
     """Best tier label for one monster at its current dist."""
-    if _is_p0(m, tier):
+    if _is_boss(m, tier):
         return "P0"
     d = float(m.dist)
-    if _is_aggressive(m, tier) and d <= tier.p1_aggressive_dist:
+    if d < tier.p1_dist:
         return "P1"
+    if d <= tier.p15_dist:
+        return "P1.5"
     if d <= tier.p2_dist:
         return "P2"
     if d <= tier.p3_dist:
         return "P3"
     if d <= tier.p4_dist:
         return "P4"
+    if d <= tier.p5_dist:
+        return "P5"
     return "P9"
 
 
@@ -231,18 +199,20 @@ def pick_by_priority_tiers(
     live = _filter_base(with_dist, policy)
 
     tiers: list[tuple[str, float, Callable[[MonsterRecord], bool]]] = [
-        ("P0", tier.p0_max_dist, lambda m: _is_p0(m, tier)),
-        ("P1", tier.p1_aggressive_dist, lambda m: _is_aggressive(m, tier)),
-        ("P2", tier.p2_dist, lambda m: True),
-        ("P3", tier.p3_dist, lambda m: True),
-        ("P4", tier.p4_dist, lambda m: True),
+        ("P0", tier.p0_max_dist, lambda m: _is_boss(m, tier)),
+        ("P1", tier.p1_dist, lambda m: m.dist < tier.p1_dist),
+        ("P1.5", tier.p15_dist, lambda m: tier.p1_dist <= m.dist <= tier.p15_dist),
+        ("P2", tier.p2_dist, lambda m: tier.p15_dist < m.dist <= tier.p2_dist),
+        ("P3", tier.p3_dist, lambda m: tier.p2_dist < m.dist <= tier.p3_dist),
+        ("P4", tier.p4_dist, lambda m: tier.p3_dist < m.dist <= tier.p4_dist),
+        ("P5", tier.p5_dist, lambda m: tier.p4_dist < m.dist <= tier.p5_dist),
     ]
 
     scan_cap = float(policy.max_dist)
     for reason, max_dist, pred in tiers:
         if reason == "P0" and not tier.p0_force_names and not tier.p0_force_ids:
             continue
-        tier_cap = min(float(max_dist), scan_cap)
+        tier_cap = float(max_dist) if reason == "P0" else min(float(max_dist), scan_cap)
         pool = [m for m in live if pred(m) and m.dist <= tier_cap]
         best = _pick_best_in_tier(pool, policy.prefer_locked_id)
         if best is not None:

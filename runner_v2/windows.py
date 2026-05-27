@@ -4,8 +4,6 @@ from dataclasses import dataclass
 
 from .log_util import log_exception_module
 
-from .log_util import log_exception_module
-
 try:
     import win32gui
     import win32process
@@ -56,6 +54,17 @@ def list_windows(keyword: str = "") -> list[WindowInfo]:
 
     win32gui.EnumWindows(cb, None)
     return out
+
+
+def find_window_by_pid(pid: int, *, keyword: str = "") -> int | None:
+    """Return game window hwnd for process pid (visible window with optional title keyword)."""
+    if not pid:
+        return None
+    target = int(pid)
+    for w in list_windows(keyword):
+        if int(w.pid) == target:
+            return int(w.hwnd)
+    return None
 
 
 def focus_window(hwnd: int) -> None:

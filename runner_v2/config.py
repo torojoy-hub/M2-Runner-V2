@@ -18,6 +18,21 @@ ROOT = Path(__file__).resolve().parents[1]
 V1_ROOT = ROOT.parent
 CONFIG_PATH = ROOT / "configs" / "runner_v2_config.json"
 
+# Memory/DLL contract: single production DLL (must match configs/runner_v2_config.json).
+PRODUCTION_DLL_REL_PATH = "m2_attack_dll/m2_attack_dll2.dll"
+
+_FORBIDDEN_DLL_PATH_FRAGMENTS = (
+    "m2_attack_dll3",
+    "m2_attack_dll4",
+    "m2_attack_dll5",
+    "m2_attack_dll6",
+    "m2_attack_dll_v2",
+    "m2_attack_dll.dll",
+    "_tmp",
+    ".tmp",
+    "direct_legacy",
+)
+
 
 DEFAULT_CONFIG = {
     "window_keyword": "M2",
@@ -47,6 +62,8 @@ DEFAULT_CONFIG = {
     # ── 纯内存模式：Bus V2 + DLL 管道 ──
     "memory_enabled": True,
     "dll_attack_enabled": True,
+    # Mainline attack: timer_wrapper_0522 -> M2_CMD_ATTACK -> TimerProc wrapper 0x292F50.
+    # Direct pipe-thread attack is deprecated and must not be used by Python runtime.
     "external_attack_enabled": False,
     "remote_attack_enabled": False,
     "remote_attack_danger_ack": False,
@@ -63,6 +80,7 @@ DEFAULT_CONFIG = {
     "dialog_p0_pause_on_detect": True,
     "dialog_p0_log_interval_sec": 1.5,
     "dialog_auto_answer_enabled": True,
+    "dialog_post_submit_clear_sec": 1.2,
     "dialog_answer_cooldown_sec": 2.0,
     "dialog_math_roi": [0, 570, 360, 675],
     "dialog_input_point": None,
@@ -120,7 +138,13 @@ DEFAULT_CONFIG = {
     "memory_attack_retry_no_damage_max": 1,
     "attack_no_damage_blacklist_sec": 8.0,
     "dll_attack_use_settimer": False,
-    "auto_pickup_enabled": True,
+    "auto_pickup_enabled": False,
+    "pickup_trigger_mode": "on_monster_death",
+    "pickup_death_radius": 100.0,
+    "pickup_drop_delay_sec": 0.5,
+    "pickup_event_ttl_sec": 5.0,
+    "pickup_max_items_per_death": 5,
+    "pickup_global_scan_enabled": False,
     "pickup_scan_interval_sec": 2.5,
     "pickup_max_attempts": 3,
     "pickup_fail_blacklist_sec": 600.0,
@@ -188,7 +212,7 @@ DEFAULT_CONFIG = {
     "target_prefer_nearest": True,
     "target_strict_max_distance": True,
     # ── DLL 攻击管道 ──
-    "dll_attack_path": "m2_attack_dll/m2_attack_dll2.dll",
+    "dll_attack_path": PRODUCTION_DLL_REL_PATH,
     "dll_attack_auto_inject": True,
     "dll_attack_mode": 0,
     "dll_attack_rate_min_interval_ms": 280,
@@ -328,6 +352,22 @@ def resolve_path(value: str) -> Path:
     if p.is_absolute():
         return p
     return (ROOT / p).resolve()
+
+
+def audit_production_dll_path(cfg: dict | None = None) -> list[str]:
+    """Return errors if dll_attack_path is not the single production DLL."""
+    cfg = cfg if cfg is not None else load_config()
+    raw = str(cfg.get("dll_attack_path", "") or "").strip().replace("\\", "/")
+    errors: list[str] = []
+    if not raw:
+        return ["dll_attack_path is empty"]
+    if raw != PRODUCTION_DLL_REL_PATH:
+        errors.append(f"dll_attack_path must be {PRODUCTION_DLL_REL_PATH!r}, got {raw!r}")
+    low = raw.lower()
+    for frag in _FORBIDDEN_DLL_PATH_FRAGMENTS:
+        if frag in low:
+            errors.append(f"dll_attack_path contains forbidden fragment {frag!r}")
+    return errors
 
 
 def load_config(log=None) -> dict:

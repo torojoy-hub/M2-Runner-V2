@@ -1,0 +1,31 @@
+# P7-A example — dry-run only (from SCRIPT_PLANNING_TEMPLATE §5)
+name: 基础补给循环
+version: 1
+
+watchdog:
+  no_action_sec: 30
+  action: restart_script
+
+steps:
+  - combat_off
+  - go_home:
+      method: hotkey
+  - route_to_npc:
+      name: 梁玉
+      timeout: 120
+  - npc_talk:
+      action: open_shop
+  - trade_sell:
+      mode: sell_list
+      items: []
+  - trade_buy:
+      mode: keep_count
+      items:
+        红药丸: 100
+        蓝香丸: 100
+  - route_to:
+      map: 云梦湖
+      x: 0
+      y: 0
+      timeout: 120
+  - combat_on

@@ -105,16 +105,20 @@ class PipeWriter:
                 anti_ptr=self._dialog_cache.anti_ptr,
             )
 
-    def schedule_dialog_refresh(self, cfg: dict | None = None) -> None:
+    def schedule_dialog_refresh(self, cfg: dict | None = None, *, force: bool = False) -> None:
         _ = cfg
         iv = 2.0
         if self.mem and getattr(self.mem, "cfg", None):
             iv = float(self.mem.cfg.get("radar_dialog_scan_sec", 2.0))
         now = time.time()
-        if now - self._last_dialog_refresh < iv:
+        if not force and now - self._last_dialog_refresh < iv:
             return
         self._last_dialog_refresh = now
         self._q.put(_QueueItem(PRIORITY["dialog"], self._next_seq(), _DialogRefreshJob()))
+
+    def force_dialog_refresh(self) -> None:
+        """Bypass radar throttle — use right after quiz submit so cache clears quickly."""
+        self.schedule_dialog_refresh(force=True)
 
     def run_pipe(self, fn: Callable[[], T], timeout: float = 3.0) -> T | None:
         """在 Writer 线程执行管道操作（战斗攻击/答题/补给同步用）。"""
@@ -143,7 +147,9 @@ class PipeWriter:
     call_sync = run_pipe
 
     def schedule_idle_pickup(self, cfg: dict, helper: Any) -> None:
-        if not bool(cfg.get("auto_pickup_enabled", True)):
+        if not bool(cfg.get("auto_pickup_enabled", False)):
+            return
+        if not bool(cfg.get("pickup_global_scan_enabled", False)):
             return
         iv = float(cfg.get("pickup_scan_interval_sec", 2.5))
         now = time.time()

@@ -163,11 +163,13 @@ def main() -> int:
 
     if policy.use_priority_tiers and tier:
         log(
-            "[demo] 选怪优先级: P0指定 → P1主动≤{:.0f} → P2≤{:.0f} → P3≤{:.0f} → P4≤{:.0f}".format(
-                tier.p1_aggressive_dist,
-                tier.p2_dist,
-                tier.p3_dist,
-                tier.p4_dist,
+            "[demo] target tiers: P0 specified -> P1<{} -> P1.5<={} -> P2<={} -> P3<={} -> P4<={} -> P5<={}".format(
+                int(tier.p1_dist),
+                int(tier.p15_dist),
+                int(tier.p2_dist),
+                int(tier.p3_dist),
+                int(tier.p4_dist),
+                int(tier.p5_dist),
             )
         )
         if tier.p0_force_names:

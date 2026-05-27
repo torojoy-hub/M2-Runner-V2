@@ -111,14 +111,28 @@ class RunnerStateChanged:
     ts: float = field(default_factory=time.time)
 
 
+@dataclass
+class MonsterKilledEvent:
+    """P4-B: combat-confirmed kill for event-driven pickup."""
+
+    monster_id: int
+    x: float
+    y: float
+    timestamp: float
+    target_name: str = ""
+    death_reason: str = ""
+
+
 SnapshotHandler = Callable[[SnapshotTick], None]
 StateHandler = Callable[[RunnerStateChanged], None]
+MonsterKilledHandler = Callable[[MonsterKilledEvent], None]
 
 
 class EventBus:
     def __init__(self):
         self._snapshot_handlers: list[SnapshotHandler] = []
         self._state_handlers: list[StateHandler] = []
+        self._monster_killed_handlers: list[MonsterKilledHandler] = []
         self.latest_snapshot: SnapshotTick | None = None
         self.runner_state: RunnerState = RunnerState.STOPPED
 
@@ -127,6 +141,16 @@ class EventBus:
 
     def subscribe_state(self, handler: StateHandler) -> None:
         self._state_handlers.append(handler)
+
+    def subscribe_monster_killed(self, handler: MonsterKilledHandler) -> None:
+        self._monster_killed_handlers.append(handler)
+
+    def publish_monster_killed(self, event: MonsterKilledEvent) -> None:
+        for h in list(self._monster_killed_handlers):
+            try:
+                h(event)
+            except Exception as exc:
+                log_exception_module("[V2_BUS] monster_killed_handler", exc, key="mk_hdl")
 
     def publish_snapshot(self, snap: SnapshotTick) -> None:
         self.latest_snapshot = snap

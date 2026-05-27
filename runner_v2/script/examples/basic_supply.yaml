@@ -1,0 +1,60 @@
+name: 基础补给循环
+version: 1
+
+vars:
+  红药: 天仙露
+
+trigger:
+  item_var: 红药
+
+watchdog:
+  no_action_sec: 30
+  action: restart_script
+
+steps:
+  - if:
+      when:
+        type: item_count
+        item_var: 红药
+        op: lt
+        value: 5
+      then:
+        - log:
+            message: "红药不足，开始补给"
+
+  - combat_off
+
+  - go_home:
+      method: hotkey
+      timeout: 15
+
+  - route_to_npc:
+      name: 梁玉
+      timeout: 30
+
+  - npc_talk:
+      action: open_shop
+      timeout: 10
+
+  - trade_sell:
+      mode: sell_list
+      items: []
+      timeout: 30
+
+  - trade_buy:
+      mode: keep_count
+      items:
+        红药丸: 100
+        蓝香丸: 100
+      timeout: 30
+
+  - route_to:
+      map: 云梦湖
+      x: 0
+      y: 0
+      timeout: 60
+
+  - combat_on
+
+  - checkpoint:
+      name: supply_done

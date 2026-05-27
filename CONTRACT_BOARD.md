@@ -214,6 +214,44 @@ Dev action:
 Implement scan_inventory() and find_by_config_id().
 ```
 
+### PlayerReader.read_world_xy
+
+Reverse Status: READY
+Dev Status: DEV_WIRING
+Owner: Reverse
+Consumer: Cursor
+
+Address / Offsets:
+
+```text
+stage      = [game_m2.exe + 0x00E3DEB4]
+player_sys = [stage + 0x3C]
+player_obj = [player_sys + 0x10A4]
+unit       = player_obj + 0x10D88
+
+world_x = FLOAT[unit + 0x50]
+world_y = FLOAT[unit + 0x54]
+
+fallback_x = FLOAT[game_m2.exe + 0x00DED268]
+fallback_y = FLOAT[game_m2.exe + 0x00DED26C]
+```
+
+Proof result:
+
+```text
+R-010 runtime CE proof on 2026-05-26: player_obj+0x10D88+0x50/+0x54 matched minimap coordinates on current map.
+game_m2.exe+0x00DED268/+0x00DED26C matched the same values on this sample and is allowed only as fallback.
+player_obj+0x2F08/+0x2F0C is not player world XY; monster obj+0x2F08/+0x2F0C remains valid for monsters.
+```
+
+Dev action:
+
+```text
+Use player_obj unit world XY as primary combat distance coordinate.
+Log source=player_obj_unit_10d88 when used.
+Keep static_ded268 only as fallback/cross-check.
+```
+
 ### MonsterReader.scan
 
 Reverse Status: READY
@@ -1016,6 +1054,7 @@ QuizApi: DEV_STUB
 
 ## 8. Change Log
 
+- 2026-05-26 [Reverse] PlayerReader.read_world_xy: changed Reverse Status from NEED_RT to READY. Evidence: R-010 CE proof found player_obj+0x10D88+0x50/+0x54 matches minimap; static DED268/6C is fallback only.
 - 2026-05-24 00:00 [Codex] Board created with initial P0/P1 contract statuses.
 - 2026-05-24 00:00 [Codex] PotionApi.use_by_config: confirmed static ECX for 0x00A20920 is item_sys=[stage+0x48]; remains NEED_RT for resource/count proof.
 - 2026-05-24 00:00 [Codex] HotkeyApi.use_slot: added static contract for 0x00C65010 with ECX=[stage+0x68]; remains NEED_RT for page/idx proof.

@@ -51,6 +51,15 @@ class PlayerLayout:
     MP_MODE_ALT = 0x1B08
     CLIENT_PLAYER_ID = 0xA4
     CURRENT_TARGET_FROM_ACTION = 0x534
+    # Actor unit block (CONTRACT_BOARD READY_RT): same world space as monster obj+0x2F08.
+    ACTOR_UNIT = 0x10D88
+    UNIT_WORLD_X = 0x50
+    UNIT_WORLD_Y = 0x54
+    UNIT_WORLD_Z = 0x58
+    # Direct world floats on player_obj (try first — mirrors MonsterObject layout).
+    WORLD_X = 0x2F08
+    WORLD_Y = 0x2F0C
+    WORLD_Z = 0x2F10
 
 
 class MonsterTree:
@@ -139,6 +148,21 @@ class AttackCall:
     CONVENTION = "thiscall"
     ECX_REGISTER = "action"
     ARG_NAMES = ("target_id", "skill_id", "flag")
+
+
+class RouteCall:
+    """
+    Walk / pathfind — TCtCreature::SetPathfindDest (R-014B).
+
+    IDA: sub_672420 @ VA 0x00672420 (base 0x00400000) -> RVA 0x00272420 (thiscall).
+    Ground click (sub_701140): ECX = player_obj + ACTOR_UNIT, mode=0, aux=0.
+    """
+
+    SET_PATHFIND_DEST_RVA = 0x00272420
+    MODE_CLICK_GROUND = 0
+    MODE_INIT_PATHFIND = 1
+    CONVENTION = "thiscall"
+    ECX_ACTOR_UNIT = "player_obj + PlayerLayout.ACTOR_UNIT (+0x10D88)"
 
 
 class GroundPickupCall:

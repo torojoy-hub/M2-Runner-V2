@@ -300,7 +300,7 @@ class ProcessMemoryIO(ProcessMemoryBase):
         if not data:
             return ""
         patterns = (
-            rb"(\d{1,8})\s*([+\-\x2d\u2212])\s*(\d{1,8})",
+            rb"(\d{1,8})\s*([+\-])\s*(\d{1,8})",
             rb"(\d{1,8})\s*([xX\*])\s*(\d{1,8})",
         )
         for pat in patterns:
@@ -515,9 +515,31 @@ class ProcessMemoryIO(ProcessMemoryBase):
         return self._read_player_xy_rpm()
 
     def _read_player_xy_rpm(self) -> tuple[float, float] | None:
-        """ReadProcessMemory / 指针链，不占攻击管道。"""
+        """PlayerReader: player_obj+0x10D88+0x50 primary; static_ded268 fallback."""
         failures = []
+
+        try:
+            from ..core.player import PlayerReader
+
+            got = PlayerReader(self).read_world_xy()
+            if got:
+                self._log_player_result(
+                    f"ok source={got.source} xy=({got.x:.1f},{got.y:.1f})"
+                )
+                return self._accept_player_xy((got.x, got.y))
+        except Exception as exc:
+            log_exception_throttled(
+                self.log,
+                "[V2_MEM] PlayerReader.read_world_xy",
+                exc,
+                self._exc_log_state,
+                "pobj_xy",
+            )
+            failures.append("player_reader:exception")
+
         for item in self.cfg.get("player_static_coord_pairs", []) or []:
+            if item.get("name") == "static_ded268":
+                continue
             name = str(item.get("name") or "static")
             try:
                 module = item.get("module", "game_m2.exe")

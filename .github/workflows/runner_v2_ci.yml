@@ -1,0 +1,32 @@
+name: Runner V2 CI
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [dev]
+
+jobs:
+  check:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compile Python
+        shell: pwsh
+        run: |
+          Get-ChildItem runner_v2 -Filter *.py | ForEach-Object { python -m py_compile $_.FullName }
+
+      - name: Check old architecture
+        run: python tools/ci/check_no_old_arch.py
+
+      - name: Check contract sync
+        run: python tools/ci/check_contract_sync.py
+
+      - name: Smoke import
+        run: python tools/ci/smoke_import.py

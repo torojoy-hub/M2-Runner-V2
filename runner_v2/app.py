@@ -8,14 +8,22 @@ from tkinter import ttk
 
 from .core_combat_plugin import CoreCombatEngine
 from .config import CONFIG_PATH, ROOT, load_config, save_config
+from .build_info import build_label
 from .event_bus import EventBus, RunnerState
 from .logger import build_logger
 from .memory import ProcessMemory
 from .memory_radar import MemoryRadar
 from .pipe_writer import PipeWriter
-from .potion import PotionManager
-from .quiz_guard import QuizGuard
-from .supply import SupplyManager
+from .manager import ServiceManager
+from .quiz_runtime_tracker import QuizRuntimeTracker
+from .quiz_ui import build_quiz_panels, refresh_quiz_panels
+from .route_portal_ui import build_route_portal_tab
+from .services.combat_service import CombatService
+from .services.potion_service import PotionService
+from .services.quiz_service import QuizService
+from .services.pickup_service import PickupService
+from .services.skill_service import SkillService
+from .services.supply_service import SupplyService
 from .log_util import log_exception
 from .windows import WINDOW_IMPORT_ERROR, WindowInfo, list_windows
 
@@ -56,21 +64,27 @@ class RunnerV2App:
         self.logger = build_logger(ROOT)
         self.log_q: queue.Queue[str] = queue.Queue()
         self.root = tk.Tk()
-        self.root.title("M2 Runner V2")
+        self.build_label_var = tk.StringVar(value=build_label())
+        self.root.title(f"M2 Runner V2 - {self.build_label_var.get()}")
         self.root.geometry("960x660")
         self.root.minsize(840, 540)
         self.win: WindowInfo | None = None
         self.mem: ProcessMemory | None = None
         self.combat: CoreCombatEngine | None = None
         self.supply = None
-        self.potion: PotionManager | None = None
+        self._supply_service: SupplyService | None = None
+        self.manager: ServiceManager | None = None
         self.bus: EventBus | None = None
         self.radar: MemoryRadar | None = None
         self.writer: PipeWriter | None = None
         self.session = None
-        self.quiz: QuizGuard | None = None
         self.worker: threading.Thread | None = None
         self.stop_event = threading.Event()
+        self.quiz_tracker = QuizRuntimeTracker(
+            jsonl_path=ROOT / "logs" / "quiz_history.jsonl",
+            log_fn=lambda msg: self.logger.info(msg) if self.logger else None,
+        )
+        self._quiz_ui_last_rev: tuple[int, float] = (0, 0.0)
         self._build_ui()
         self.root.after(100, self._drain_logs)
 
@@ -89,6 +103,7 @@ class RunnerV2App:
         top = ttk.Frame(outer)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         top.columnconfigure(3, weight=1)
+        top.columnconfigure(7, weight=1)
 
         ttk.Label(top, text="窗口", font=("Segoe UI", 9)).grid(row=0, column=0, padx=(0, 2))
         e = ttk.Entry(top, textvariable=self.keyword_var, width=16)
@@ -98,11 +113,14 @@ class RunnerV2App:
         ttk.Button(top, text="启动", width=8, command=self.start, style="Green.TButton").grid(row=0, column=4, padx=1)
         ttk.Button(top, text="停止", width=8, command=self.stop, style="Red.TButton").grid(row=0, column=5, padx=1)
         ttk.Button(top, text="保存", width=8, command=self.save).grid(row=0, column=6, padx=(1, 0))
+        ttk.Label(top, textvariable=self.build_label_var, style="Build.TLabel").grid(
+            row=0, column=7, sticky="e", padx=(10, 4)
+        )
 
         ttk.Label(top, textvariable=self.status_var, style="Status.TLabel").grid(
-            row=2, column=0, columnspan=7, sticky="w", padx=4, pady=(2, 0))
+            row=2, column=0, columnspan=8, sticky="w", padx=4, pady=(2, 0))
         ttk.Label(top, textvariable=self.count_var, style="Count.TLabel").grid(
-            row=3, column=0, columnspan=7, sticky="w", padx=4, pady=(0, 2))
+            row=3, column=0, columnspan=8, sticky="w", padx=4, pady=(0, 2))
 
         # ---- 标签页 ----
         nb = ttk.Notebook(outer)
@@ -126,7 +144,9 @@ class RunnerV2App:
         self._build_pickup_tab(nb)
         self._build_supply_tab(nb)
         self._build_quiz_tab(nb)
+        self._build_route_tab(nb)
         self._build_dashboard_tab(nb)
+        self._route_dump_busy = False
 
     def _setup_style(self):
         s = ttk.Style()
@@ -137,6 +157,7 @@ class RunnerV2App:
         s.configure("Status.TLabel", font=("Segoe UI", 9), foreground="#064f9e")
         s.configure("Count.TLabel", font=("Segoe UI", 9, "bold"), foreground="#006400")
         s.configure("Hint.TLabel", font=("Segoe UI", 8), foreground="#999")
+        s.configure("Build.TLabel", font=("Segoe UI", 8), foreground="#666")
 
     def _build_stat_bar(self, parent):
         bar = ttk.Frame(parent, padding=4)
@@ -433,29 +454,12 @@ class RunnerV2App:
     def _build_quiz_tab(self, nb):
         tab = ttk.Frame(nb, padding=8)
         nb.add(tab, text="  答题  ")
-        tab.columnconfigure(1, weight=1)
-        r = 0
-        ttk.Label(tab, text="\u25B8 答题检测 \u2705", style="Section.TLabel").grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        r += 1
-        ttk.Label(tab, text="检测方式:").grid(row=r, column=0, sticky="w", padx=(0, 4))
-        ttk.Label(tab, text="DLL内存 (anti+38C) + libmem Hook (007498F0)").grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Label(tab, text="答题方式:").grid(row=r, column=0, sticky="w", padx=(0, 4))
-        ttk.Label(tab, text="libmem Hook → 直接计算答案 → PostMessage输入", foreground="#006400").grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Label(tab, text=f"答案规则: 1=加法 2=减法 3=连接 4=取位数", foreground="#888").grid(
-            row=r, column=0, columnspan=3, sticky="w", padx=4)
-        r += 1
-        ttk.Separator(tab, orient="horizontal").grid(row=r, column=0, columnspan=3, sticky="ew", pady=8)
-        r += 1
-        ttk.Label(tab, text="\u25B8 开发中", style="Section.TLabel").grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        r += 1
-        for t in ["答题历史记录", "答题统计追踪", "答题超时自动恢复"]:
-            ttk.Label(tab, text=f"  \u23F3 {t}", foreground="#aaa").grid(
-                row=r, column=0, columnspan=3, sticky="w")
-            r += 1
+        build_quiz_panels(tab, self)
+
+    def _build_route_tab(self, nb):
+        tab = ttk.Frame(nb, padding=8)
+        nb.add(tab, text="  地图/门  ")
+        build_route_portal_tab(tab, self)
 
     def _build_dashboard_tab(self, nb):
         tab = ttk.Frame(nb, padding=8)
@@ -607,6 +611,7 @@ class RunnerV2App:
                 f"杀:{s.get('kills', 0)} 切:{s.get('switches', 0)} "
                 f"目标:{int(s.get('current_target', 0) or 0):08X} 状态:{self.combat.state}"
             )
+        refresh_quiz_panels(self)
         self.root.after(100, self._drain_logs)
 
     def scan_window(self):
@@ -704,21 +709,54 @@ class RunnerV2App:
         self.radar = MemoryRadar(self.cfg, self.mem, self.log, writer=self.writer)
         if bool(self.cfg.get("radar_background_enabled", True)):
             self.radar.start_background()
-        self.combat = CoreCombatEngine(self.cfg, self.mem, self.log, writer=self.writer)
+        self.combat = CoreCombatEngine(
+            self.cfg, self.mem, self.log, writer=self.writer, bus=self.bus
+        )
         self.combat.start()
-        self.quiz = QuizGuard(self.cfg, self.bus, self.mem, self.combat, self.log, self.writer)
         self.bus.set_runner_state(RunnerState.RUNNING, "combat_started")
-        self.potion = PotionManager(self.log, lambda: self.cfg, self.mem, writer=self.writer)
-        self.potion.start()
-        self.supply = SupplyManager(
-            self.log,
-            lambda: self.cfg,
-            self.mem,
-            self.win,
-            self.combat,
+        self.manager = ServiceManager(
+            self.cfg,
             bus=self.bus,
             writer=self.writer,
+            mem=self.mem,
+            combat=self.combat,
+            log=self.log,
+            services=[],
         )
+        self._supply_service = SupplyService(
+            cfg_getter=lambda: self.cfg,
+            mem=self.mem,
+            win=self.win,
+            combat=self.combat,
+            bus=self.bus,
+            writer=self.writer,
+            log=self.log,
+            pause_tokens=self.manager.pause_tokens,
+        )
+        self.manager.services = [
+            QuizService(
+                cfg=self.cfg,
+                pause_tokens=self.manager.pause_tokens,
+                bus=self.bus,
+                mem=self.mem,
+                writer=self.writer,
+                log=self.log,
+                tracker=self.quiz_tracker,
+            ),
+            PotionService(cfg_getter=lambda: self.cfg, mem=self.mem, writer=self.writer, log=self.log),
+            PickupService(
+                cfg=self.cfg,
+                combat=self.combat,
+                bus=self.bus,
+                writer=self.writer,
+                log=self.log,
+            ),
+            SkillService(),
+            self._supply_service,
+            CombatService(combat=self.combat, bus=self.bus, pause_tokens=self.manager.pause_tokens),
+        ]
+        self.supply = self._supply_service.manager
+        self.manager.start()
         self.worker = threading.Thread(target=self._loop, name="RunnerV2Combat", daemon=True)
         self.worker.start()
 
@@ -751,10 +789,14 @@ class RunnerV2App:
         if self.writer:
             self.writer.stop()
             self.writer = None
-        if self.potion:
-            self.potion.stop()
-            self.potion = None
-        self.quiz = None
+        if getattr(self, "manager", None):
+            try:
+                self.manager.stop()
+            except Exception:
+                pass
+            self.manager = None
+        self._supply_service = None
+        self.supply = None
         self.radar = None
         self.combat = None
         if self.bus:
@@ -781,8 +823,7 @@ class RunnerV2App:
             self.writer,
             self.mem,
             self.log,
-            quiz=self.quiz,
-            supply=self.supply,
+            manager=self.manager,
             stop_event=self.stop_event,
         )
         tick = float(self.cfg.get("combat_tick_sec", 0.08))
@@ -798,6 +839,8 @@ class RunnerV2App:
 
     def supply_active(self) -> bool:
         """返回补给状态机是否正在运行"""
+        if self._supply_service:
+            return self._supply_service.is_active()
         return bool(self.supply and self.supply.state.state != "IDLE")
 
     def run(self):

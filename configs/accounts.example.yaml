@@ -1,0 +1,10 @@
+# Example accounts file — copy to configs/accounts.yaml (gitignored) and fill locally.
+# Never commit real passwords.
+version: 1
+accounts:
+  - id: demo_main
+    label: "Demo (replace before use)"
+    username: "your_username_here"
+    password: "REPLACE_ME"
+    server: ""
+    character_slot: 1

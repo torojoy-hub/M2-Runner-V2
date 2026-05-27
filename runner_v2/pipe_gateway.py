@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable, TypeVar
 
 from .core.contracts.types import AttackProof, AttackResult, TradeResult
-from .core.pipe_attack import PipeAttackCounters, PipeAttackModeState, perform_pipe_attack
+from .core.pipe_attack import PipeAttackCounters, perform_pipe_attack
 from .core.stage import read_stage
 from .event_bus import DialogSnapshot
 from .log_util import log_exception
@@ -25,7 +25,6 @@ class PipeGateway:
     def __init__(self, mem: Any, log: Callable[[str], None]):
         self.mem = mem
         self.log = log
-        self._attack_mode = PipeAttackModeState()
         self._attack_counters = PipeAttackCounters()
         self._last_rate_limit_log = 0.0
         self._last_pipe_target_id = 0
@@ -50,7 +49,9 @@ class PipeGateway:
         c = self._attack_counters
         return {"attacks_ok": c.attacks_ok, "attacks_fail": c.attacks_fail}
 
-    def write_current_target(self, target_id: int) -> bool:
+    def write_current_target(self, target_id: int, *, force: bool = False) -> bool:
+        if not force and not bool(getattr(self.mem, "cfg", {}).get("attack_write_current_target_enabled", False)):
+            return False
         tid = int(target_id) & 0xFFFFFFFF
         if not tid:
             return False
@@ -94,8 +95,8 @@ class PipeGateway:
             tid,
             int(skill_id),
             int(flag),
-            mode_state=self._attack_mode,
             counters=self._attack_counters,
+            cfg=getattr(self.mem, "cfg", {}) or {},
         )
         if res.detail == "pipe_rate_limited":
             now = time.time()
@@ -107,6 +108,20 @@ class PipeGateway:
     def set_rate_limit(self, min_interval_ms: int, max_per_minute: int) -> bool:
         def _call(c):
             rsp = c.set_rate_limit(int(min_interval_ms), int(max_per_minute))
+            return bool(rsp and getattr(rsp, "ok", False))
+
+        return self._pipe(_call, False)
+
+    def set_attack_mode(self, mode: int) -> bool:
+        def _call(c):
+            rsp = c.set_attack_mode(int(mode))
+            return bool(rsp and getattr(rsp, "ok", False))
+
+        return self._pipe(_call, False)
+
+    def set_attack_offset(self, offset: int) -> bool:
+        def _call(c):
+            rsp = c.set_attack_offset(int(offset))
             return bool(rsp and getattr(rsp, "ok", False))
 
         return self._pipe(_call, False)
@@ -124,8 +139,10 @@ class PipeGateway:
                 dialog.a3 = int(getattr(qstate, "a3", 0) or 0)
                 dialog.op = int(getattr(qstate, "op", 0) or 0)
                 dialog.anti_ptr = int(getattr(qstate, "anti_ptr", 0) or 0)
-            if cap and cap.ok and cap.a2 > 0:
+            if cap and cap.ok and int(cap.a2 or 0) > 0 and int(cap.op or 0) > 0:
                 dialog.a2, dialog.a3, dialog.op = cap.a2, cap.a3, cap.op
+            elif qstate and dialog.quiz_active and int(dialog.a2 or 0) > 0 and int(dialog.op or 0) > 0:
+                pass  # qstate operands already applied
             return dialog
 
         return self._pipe(_call, dialog)
@@ -133,11 +150,72 @@ class PipeGateway:
     def read_quiz_capture(self) -> tuple[int, int, int]:
         def _call(c):
             cap = c.read_quiz_capture()
-            if cap and cap.ok and cap.a2 > 0:
+            if cap and cap.ok and cap.a2 > 0 and cap.op > 0:
                 return int(cap.a2), int(cap.a3), int(cap.op)
+            qs = c.quiz_state()
+            if qs and qs.active and int(qs.a2 or 0) > 0 and int(qs.op or 0) > 0:
+                return int(qs.a2), int(qs.a3), int(qs.op)
             return 0, 0, 0
 
         return self._pipe(_call, (0, 0, 0))
+
+    def read_quiz_operand_diag(self) -> dict[str, int | bool | str]:
+        """Fresh qstate vs capture operands (quiz debug)."""
+
+        def _call(c):
+            qs = c.quiz_state()
+            cap = c.read_quiz_capture()
+            out: dict[str, int | bool | str] = {
+                "qstate_a2": 0,
+                "qstate_a3": 0,
+                "qstate_op": 0,
+                "qstate_active": False,
+                "hook_installed": False,
+                "capture_a2": 0,
+                "capture_a3": 0,
+                "capture_op": 0,
+                "capture_ok": False,
+                "capture_parse_ok": True,
+                "capture_diag_reason": -1,
+                "capture_diag_label": "",
+            }
+            if qs is not None:
+                out["qstate_a2"] = int(getattr(qs, "a2", 0) or 0)
+                out["qstate_a3"] = int(getattr(qs, "a3", 0) or 0)
+                out["qstate_op"] = int(getattr(qs, "op", 0) or 0)
+                out["qstate_active"] = bool(getattr(qs, "active", False))
+                out["hook_installed"] = bool(getattr(qs, "hook_installed", False))
+            if cap is not None:
+                out["capture_a2"] = int(getattr(cap, "a2", 0) or 0)
+                out["capture_a3"] = int(getattr(cap, "a3", 0) or 0)
+                out["capture_op"] = int(getattr(cap, "op", 0) or 0)
+                out["capture_ok"] = bool(getattr(cap, "ok", False))
+                out["capture_parse_ok"] = bool(getattr(cap, "parse_ok", True))
+                out["capture_diag_reason"] = int(getattr(cap, "diag_reason", -1) or -1)
+                if not out["hook_installed"]:
+                    out["hook_installed"] = bool(getattr(cap, "hook_installed", False))
+            reason = int(out["capture_diag_reason"])
+            labels = {
+                0: "ok",
+                1: "no_hook",
+                2: "hook_not_fired",
+                3: "inactive",
+                4: "zero_operands",
+            }
+            out["capture_diag_label"] = labels.get(reason, "unknown" if reason >= 0 else "")
+            active = bool(out["qstate_active"])
+            has_ops = int(out["qstate_a2"] or 0) > 0 and int(out["qstate_op"] or 0) > 0
+            if active and not has_ops and not out["hook_installed"]:
+                out["capture_diag_label"] = "active_no_hook"
+            elif active and not has_ops and out["capture_diag_label"] == "hook_not_fired":
+                out["capture_diag_label"] = "active_hook_not_fired"
+            elif active and not has_ops and out["capture_diag_label"] == "ok":
+                out["capture_diag_label"] = "active_no_operands"
+            if cap is not None and not bool(out["capture_parse_ok"]):
+                out["capture_diag_label"] = "parse_error"
+            return out
+
+        return self._pipe(_call, {})
 
     def quiz_submit(self, answer: int) -> bool:
         return self._pipe(lambda c: bool(c.quiz_submit(int(answer))), False)
@@ -170,7 +248,9 @@ class PipeGateway:
         return self._pipe(lambda c: c.read_player(), None)
 
     def move_to(self, x: float, y: float, z: float = 0.0) -> bool:
-        return self._pipe(lambda c: bool(c.move_to(float(x), float(y), float(z))), False)
+        ok = self._pipe(lambda c: bool(c.move_to(float(x), float(y), float(z))), False)
+        self.log(f"[V2_ROUTE] move_to x={float(x):.1f} y={float(y):.1f} z={float(z):.1f} ok={ok}")
+        return ok
 
     def trade_check(self) -> tuple[bool, int]:
         return self._pipe(lambda c: c.trade_check(), (False, 0))

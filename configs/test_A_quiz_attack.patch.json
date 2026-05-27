@@ -1,0 +1,12 @@
+{
+  "_comment": "实机测试 A：仅开答题，验证不污染攻击基线。合并到 configs/runner_v2_config.json 后启动。",
+  "attack_path": "timer_wrapper_0522",
+  "auto_pickup_enabled": false,
+  "auto_potion_enabled": false,
+  "supply_enabled": false,
+  "dialog_p0_enabled": true,
+  "dialog_auto_answer_enabled": true,
+  "dialog_keyboard_fallback_on_pipe_fail": false,
+  "dialog_max_pause_sec": 25.0,
+  "dialog_residual_ignore_sec": 60.0
+}

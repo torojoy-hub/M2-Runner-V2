@@ -9,6 +9,7 @@ from typing import Any, Callable
 from .core.offsets import DEFAULT_GAME_IMAGE_BASE, GroundPickupCall, StaticRVA
 from .item_table import is_allowed as _item_is_allowed, match_blocked as _item_is_blocked
 from .log_util import log_exception
+from .pickup_events import filter_items_near_death
 from .win_process import (
     PROCESS_ACCESS_SHELLCODE,
     alloc_remote_executable,
@@ -30,6 +31,12 @@ class PickupHelper:
         self._low_space_log_at = 0.0
 
     def setup_shellcode(self, mem: Any, writer: Any = None) -> None:
+        cfg = getattr(mem, "cfg", {}) or {} if mem else {}
+        if not bool(cfg.get("pickup_use_remote_shellcode", False)):
+            self.log(
+                "[V2_PICKUP_SHELL] remote shellcode disabled — DLL internal pickup only"
+            )
+            return
         if self._shellcode_addr or not mem or not mem.pid:
             return
         pid = int(mem.pid)
@@ -91,9 +98,96 @@ class PickupHelper:
 
     def auto_pickup_allowed(self, gw: Any, cfg: dict, now: float | None = None) -> bool:
         """背包空余 >= pickup_min_free_slots 时才允许调度自动拾取。"""
-        if not bool(cfg.get("auto_pickup_enabled", True)):
+        if not bool(cfg.get("auto_pickup_enabled", False)):
             return False
         return self._inventory_has_free_slots(gw, cfg, now or time.time())
+
+    def pickup_local_at_death(
+        self,
+        gw: Any,
+        cfg: dict,
+        *,
+        death_x: float,
+        death_y: float,
+        now: float,
+        log_scan: Callable[[str], None] | None = None,
+    ) -> int:
+        """One scan_ground; pick items within death radius only (P4-B)."""
+        self._expire_pickup_state(now)
+        emit = log_scan or self.log
+
+        if not self._inventory_has_free_slots(gw, cfg, now):
+            return 0
+
+        radius = float(cfg.get("pickup_death_radius", 100.0))
+        max_items = max(1, int(cfg.get("pickup_max_items_per_death", 5)))
+        item_allow_names = cfg.get("item_allow_names", []) or []
+        item_block_names = cfg.get("item_block_names", []) or []
+        verify_delay = min(
+            float(cfg.get("pickup_verify_delay_sec", 0.25)),
+            float(cfg.get("pickup_verify_delay_max_sec", 0.12)),
+        )
+        max_try = max(1, int(cfg.get("pickup_max_attempts", 3)))
+
+        try:
+            ground = gw.scan_ground_items()
+            if not ground or not ground.ok or not ground.items:
+                emit(f"[V2_PICKUP_SCAN_LOCAL] radius={radius:.0f} hits=0")
+                return 0
+
+            local = filter_items_near_death(
+                ground.items,
+                death_x=death_x,
+                death_y=death_y,
+                radius=radius,
+            )
+            emit(f"[V2_PICKUP_SCAN_LOCAL] radius={radius:.0f} hits={len(local)}")
+            if not local:
+                return 0
+
+            def _death_dist_sq(item) -> float:
+                dx = float(item.x) - float(death_x)
+                dy = float(item.y) - float(death_y)
+                return dx * dx + dy * dy
+
+            local.sort(key=_death_dist_sq)
+            picked = 0
+            for item in local:
+                if picked >= max_items:
+                    break
+                gid = int(getattr(item, "ground_id", 0) or 0)
+                if not gid or gid in self._picked_items or self._is_blacklisted(gid, now):
+                    continue
+                cfg_id = int(getattr(item, "config_id", 0) or 0)
+                if _item_is_blocked(cfg_id, item_block_names):
+                    continue
+                if not _item_is_allowed(cfg_id, item_allow_names):
+                    continue
+                if not gw.ground_pickup(gid):
+                    self._record_pickup_fail(gid, now, cfg, max_try)
+                    continue
+                if verify_delay > 0:
+                    time.sleep(verify_delay)
+                if self._ground_item_still_present(gw, gid):
+                    self._record_pickup_fail(gid, now, cfg, max_try)
+                    continue
+                self._picked_items[gid] = now
+                self._fail_counts.pop(gid, None)
+                self._blacklist.pop(gid, None)
+                picked += 1
+                self.log(
+                    f"[V2_PICKUP] ok gid={gid:08X} cfg=0x{cfg_id:04X} "
+                    f"death_dist={_death_dist_sq(item):.0f}"
+                )
+                if self.on_pickup_ok:
+                    try:
+                        self.on_pickup_ok()
+                    except Exception as e:
+                        log_exception(self.log, "[V2_PICKUP] on_pickup_ok", e)
+            return picked
+        except Exception as e:
+            log_exception(self.log, "[V2_PICKUP] local_at_death", e)
+        return 0
 
     def pickup_once_via_gateway(self, gw: Any, cfg: dict, now: float) -> bool:
         """仅在 PipeWriter 线程调用。"""
@@ -106,7 +200,10 @@ class PickupHelper:
         item_block_names = cfg.get("item_block_names", []) or []
         max_dist_sq = int(cfg.get("pickup_max_dist_sq", 250000))
         max_try = max(1, int(cfg.get("pickup_max_attempts", 3)))
-        verify_delay = float(cfg.get("pickup_verify_delay_sec", 0.25))
+        verify_delay = min(
+            float(cfg.get("pickup_verify_delay_sec", 0.25)),
+            float(cfg.get("pickup_verify_delay_max_sec", 0.12)),
+        )
 
         try:
             ground = gw.scan_ground_items()
